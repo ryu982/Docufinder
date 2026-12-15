@@ -34,7 +34,8 @@ pub(crate) fn collect_files(
 
     if recursive {
         let mut visited = std::collections::HashSet::new();
-        // 시작 디렉토리를 정규화하여 visited에 추가
+        // 시작 디렉토리를 정규화(및 원본 경로)하여 visited에 추가
+        visited.insert(dir.to_path_buf());
         if let Ok(canonical) = dir.canonicalize() {
             visited.insert(canonical);
         }
@@ -140,17 +141,20 @@ fn collect_files_recursive(
                 continue;
             }
 
-            // 심볼릭 링크 순환 방지: 정규화된 경로로 중복 체크
-            if let Ok(canonical) = path.canonicalize() {
-                if visited.insert(canonical) {
-                    collect_files_recursive(&path, files, visited, cancel_flag, excluded_dirs);
-                } else {
-                    tracing::debug!("Skipping already visited dir: {:?}", path);
+            // 심볼릭 링크만 canonicalize로 순환 방지 — 일반 디렉토리는 canonicalize syscall 생략
+            // (Windows/HDD/SMB에서 디렉토리당 CreateFileW+GetFinalPathNameByHandleW 제거).
+            if file_type.is_symlink() {
+                if let Ok(canonical) = path.canonicalize() {
+                    if visited.insert(canonical) {
+                        collect_files_recursive(&path, files, visited, cancel_flag, excluded_dirs);
+                    } else {
+                        tracing::debug!("Skipping already visited symlink dir: {:?}", path);
+                    }
                 }
             } else if visited.insert(path.clone()) {
                 collect_files_recursive(&path, files, visited, cancel_flag, excluded_dirs);
             } else {
-                tracing::debug!("Skipping already visited dir (no canonical): {:?}", path);
+                tracing::debug!("Skipping already visited dir: {:?}", path);
             }
         } else if file_type.is_file() {
             // Office 임시 파일 (~$) 및 Windows 시스템 파일 제외
@@ -234,20 +238,18 @@ pub(crate) fn save_file_metadata_only(
     // 먼저 지운다 — 남기면 해제된 chunks.id 가 재사용될 때 다른 문서 임베딩이 붙는다
     // (클라우드 placeholder 로 바뀐 파일·크기 초과 등 호출부가 따로 챙기지 않던 경로들).
     let has_chunks: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM chunks WHERE file_id = ?1)",
-            [file_id],
-            |row| row.get(0),
-        )
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM chunks WHERE file_id = ?1)")
+        .and_then(|mut s| s.query_row([file_id], |row| row.get(0)))
         .unwrap_or(false);
     if has_chunks {
         remove_vectors_for_path(conn, path, vector_index);
         db::retry_on_busy(|| db::delete_chunks_for_file_no_tx(conn, file_id))
             .map_err(|e| IndexError::DbError(e.to_string()))?;
-        let _ = conn.execute(
-            "UPDATE files SET fts_indexed_at = NULL, vector_indexed_at = NULL WHERE id = ?1",
-            [file_id],
-        );
+        let _ = conn
+            .prepare_cached(
+                "UPDATE files SET fts_indexed_at = NULL, vector_indexed_at = NULL WHERE id = ?1",
+            )
+            .and_then(|mut s| s.execute([file_id]));
     }
 
     // Lineage 부여 — 메타데이터만 수집된 파일도 즉시 그룹핑 가능하게

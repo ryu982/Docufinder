@@ -23,22 +23,27 @@ pub(super) fn spawn_startup_sync_async(app_handle: AppHandle) {
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
 
-        // 지난 실행이 벡터를 저장하기 전에 끝나면 DB 에서 사라진 청크의 벡터가 남는다. 그 chunks.id 가
-        // 재사용되면 벡터 워커는 "이미 있음"으로 건너뛰어 다른 문서의 임베딩이 붙으므로, 색인 전에 정리한다.
+        // 지난 실행이 벡터를 저장하기 전에 끝나면 DB 에서 사라진 청크의 벡터가 남는다.
+        // 단, 시맨틱 검색이 꺼져 있거나 벡터 인덱스가 비어 있으면 수백만 행 `SELECT id FROM chunks` 를 생략한다.
         let vector_target = app_handle
             .try_state::<RwLock<AppContainer>>()
             .and_then(|cs| {
-                cs.read()
-                    .ok()
-                    .and_then(|c| Some((c.db_path.clone(), c.get_vector_index().ok()?)))
+                cs.read().ok().and_then(|c| {
+                    if !c.get_settings().semantic_search_enabled {
+                        return None;
+                    }
+                    let vi = c.get_vector_index().ok()?;
+                    if vi.chunk_count() == 0 {
+                        return None;
+                    }
+                    Some((c.db_path.clone(), vi))
+                })
             });
         if let Some((db_path, vi)) = vector_target {
             let _ = tokio::task::spawn_blocking(move || {
                 let Ok(conn) = crate::db::get_connection(&db_path) else {
                     return;
                 };
-                // 읽다 만 목록으로 정리하면 멀쩡한 벡터까지 지워지고, 그 파일은 vector_indexed_at 이
-                // 남아 다시 임베딩되지도 않는다 — 한 행이라도 못 읽으면 이번 정리는 건너뛴다.
                 let live: std::collections::HashSet<i64> =
                     match conn.prepare("SELECT id FROM chunks") {
                         Ok(mut stmt) => match stmt
@@ -64,7 +69,14 @@ pub(super) fn spawn_startup_sync_async(app_handle: AppHandle) {
             .await;
         }
 
-        let (folders_to_sync, service, include_subfolders, max_file_size_mb, exclude_dirs) = {
+        let (
+            folders_to_sync,
+            has_unsynced_folders,
+            service,
+            include_subfolders,
+            max_file_size_mb,
+            exclude_dirs,
+        ) = {
             let container_state = match app_handle.try_state::<RwLock<AppContainer>>() {
                 Some(c) => c,
                 None => return,
@@ -78,6 +90,7 @@ pub(super) fn spawn_startup_sync_async(app_handle: AppHandle) {
                 Err(_) => return,
             };
             let folder_infos = crate::db::get_watched_folders_with_info(&conn).unwrap_or_default();
+            let total_folder_count = folder_infos.len();
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs() as i64)
@@ -105,11 +118,15 @@ pub(super) fn spawn_startup_sync_async(app_handle: AppHandle) {
                 .collect();
 
             if completed.is_empty() {
+                // 최근에 이미 동기화되었더라도 last_sync_at 을 기록해 2분 뒤 periodic_sync 재스캔 방지
+                container.mark_sync_done(now);
                 return;
             }
 
+            let has_unsynced = completed.len() < total_folder_count;
             (
                 completed,
+                has_unsynced,
                 container.index_service(),
                 container.get_settings().include_subfolders,
                 container.get_settings().max_file_size_mb,
@@ -193,32 +210,34 @@ pub(super) fn spawn_startup_sync_async(app_handle: AppHandle) {
             }
         }
 
-        // stale prune — sync 대상이 아니었던 폴더 (인덱싱 중/skip)에도 잔재 레코드 남을 수 있음.
-        // 디스크에 실재하지 않는 모든 files 레코드를 일괄 삭제. 10만 파일 기준 수초.
-        let db_path_for_prune = db_path.clone();
-        let vector_index_for_prune = app_handle
-            .try_state::<RwLock<AppContainer>>()
-            .and_then(|cs| cs.read().ok().and_then(|c| c.get_vector_index().ok()));
-        let _ = tokio::task::spawn_blocking(move || {
-            match crate::commands::maintenance::prune_missing_files_impl(
-                &db_path_for_prune,
-                vector_index_for_prune.as_deref(),
-            ) {
-                Ok(r) if r.pruned > 0 => tracing::info!(
-                    "[Startup Prune] {} stale records cleaned ({}ms)",
-                    r.pruned,
-                    r.elapsed_ms
-                ),
-                Ok(_) => {}
-                Err(e) => tracing::warn!("[Startup Prune] failed: {:?}", e),
-            }
-        })
-        .await;
+        // stale prune — 모든 감시 폴더가 방금 sync_folder 로 정상 동기화됐다면 삭제 파일이 이미
+        // 반영됐으므로 수십만 행 전수 stat() 를 생략한다. 미완료/스킵/실패 폴더가 있을 때만 실행.
+        if has_unsynced_folders || synced_folders.len() < folders_to_sync.len() {
+            let db_path_for_prune = db_path.clone();
+            let vector_index_for_prune = app_handle
+                .try_state::<RwLock<AppContainer>>()
+                .and_then(|cs| cs.read().ok().and_then(|c| c.get_vector_index().ok()));
+            let _ = tokio::task::spawn_blocking(move || {
+                match crate::commands::maintenance::prune_missing_files_impl(
+                    &db_path_for_prune,
+                    vector_index_for_prune.as_deref(),
+                ) {
+                    Ok(r) if r.pruned > 0 => tracing::info!(
+                        "[Startup Prune] {} stale records cleaned ({}ms)",
+                        r.pruned,
+                        r.elapsed_ms
+                    ),
+                    Ok(_) => {}
+                    Err(e) => tracing::warn!("[Startup Prune] failed: {:?}", e),
+                }
+            })
+            .await;
+        }
 
-        // 루프 완료 후 watcher 복구 — resume 은 폴더 목록 조회 성공 여부와 무관하게
-        // 수행한다 (DB 연결 실패 시에도 pause_count 짝은 맞춰야 감시가 죽지 않음)
+        // 루프 완료 후 watcher 복구 + last_sync_at 기록 (부팅 직후 periodic_sync/포커스 중복 스캔 차단)
         if let Some(cs) = app_handle.try_state::<RwLock<AppContainer>>() {
             if let Ok(c) = cs.read() {
+                c.mark_sync_done(chrono::Utc::now().timestamp());
                 let remaining: Vec<String> = crate::db::get_connection(&c.db_path)
                     .ok()
                     .and_then(|conn| crate::db::get_watched_folders(&conn).ok())

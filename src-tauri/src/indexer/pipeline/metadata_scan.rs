@@ -88,6 +88,11 @@ pub fn scan_metadata_only(
         walkdir::WalkDir::new(folder_path).max_depth(1)
     };
 
+    // 루트가 git 프로젝트면 gitignore 매처 등록
+    if folder_path.join(".git").exists() {
+        crate::indexer::gitignore_matcher::global().register_root(folder_path);
+    }
+
     // filter_entry로 제외 디렉토리 하위 전체를 건너뛰기
     for entry in walker
         .into_iter()
@@ -100,6 +105,12 @@ pub fn scan_metadata_only(
                 }
                 // 제외 디렉토리 목록 체크
                 if is_excluded_dir(e.path(), excluded_dirs) {
+                    return false;
+                }
+                if e.path().join(".git").exists() {
+                    crate::indexer::gitignore_matcher::global().register_root(e.path());
+                }
+                if crate::indexer::gitignore_matcher::global().is_ignored(e.path(), true) {
                     return false;
                 }
             }
@@ -124,9 +135,16 @@ pub fn scan_metadata_only(
 
         let path = entry.path();
 
-        // 임시 파일 제외
+        // 임시 파일 및 시스템 파일 제외
         let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if file_name.starts_with("~$") || file_name.starts_with('.') {
+        if file_name.starts_with("~$")
+            || file_name.starts_with('.')
+            || crate::indexer::exclusions::is_excluded_system_file(file_name)
+        {
+            continue;
+        }
+
+        if crate::indexer::gitignore_matcher::global().is_ignored(path, false) {
             continue;
         }
 

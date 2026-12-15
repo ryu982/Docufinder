@@ -18,7 +18,6 @@ use crate::utils::idle_detector;
 use crossbeam_channel::{bounded, RecvTimeoutError};
 use rayon::prelude::*;
 use rusqlite::{params, Connection};
-use std::fs;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -77,11 +76,16 @@ pub fn sync_folder_fts(
     // 개선: SQLite TEMP TABLE에 FS 경로 적재 → SQL JOIN으로 diff 계산 (~40-80MB)
     conn.execute_batch(
         "CREATE TEMP TABLE IF NOT EXISTS _sync_fs \
-         (path TEXT PRIMARY KEY NOT NULL, modified_at INTEGER NOT NULL)",
+         (path TEXT PRIMARY KEY NOT NULL, modified_at INTEGER NOT NULL, size INTEGER NOT NULL DEFAULT 0)",
     )
     .map_err(|e| IndexError::DbError(e.to_string()))?;
     conn.execute_batch("DELETE FROM _sync_fs")
         .map_err(|e| IndexError::DbError(e.to_string()))?;
+
+    // 루트가 git 프로젝트면 gitignore 매처 등록
+    if folder_path.join(".git").exists() {
+        crate::indexer::gitignore_matcher::global().register_root(folder_path);
+    }
 
     let walker = if recursive {
         walkdir::WalkDir::new(folder_path)
@@ -93,7 +97,7 @@ pub fn sync_folder_fts(
     conn.execute_batch("BEGIN")
         .map_err(|e| IndexError::DbError(e.to_string()))?;
     let mut insert_stmt = conn
-        .prepare("INSERT OR REPLACE INTO _sync_fs (path, modified_at) VALUES (?1, ?2)")
+        .prepare("INSERT OR REPLACE INTO _sync_fs (path, modified_at, size) VALUES (?1, ?2, ?3)")
         .map_err(|e| IndexError::DbError(e.to_string()))?;
     let mut insert_batch_count = 0usize;
 
@@ -106,6 +110,12 @@ pub fn sync_folder_fts(
                     return false;
                 }
                 if is_excluded_dir(e.path(), excluded_dirs) {
+                    return false;
+                }
+                if e.path().join(".git").exists() {
+                    crate::indexer::gitignore_matcher::global().register_root(e.path());
+                }
+                if crate::indexer::gitignore_matcher::global().is_ignored(e.path(), true) {
                     return false;
                 }
             }
@@ -135,9 +145,17 @@ pub fn sync_folder_fts(
 
         let path = entry.path();
 
-        // 임시 파일 / 숨김 파일 제외
+        // 임시 파일 / 숨김 파일 / 시스템 파일 제외
         let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if file_name.starts_with("~$") || file_name.starts_with('.') {
+        if file_name.starts_with("~$")
+            || file_name.starts_with('.')
+            || crate::indexer::exclusions::is_excluded_system_file(file_name)
+        {
+            continue 'walk;
+        }
+
+        // .gitignore 매치 파일 제외 (개발 프로젝트 산출물 주기 동기화 유입 차단)
+        if crate::indexer::gitignore_matcher::global().is_ignored(path, false) {
             continue 'walk;
         }
 
@@ -152,14 +170,26 @@ pub fn sync_folder_fts(
         }
 
         let path_str = path.to_string_lossy();
-        let modified_at = fs::metadata(path)
+        // entry.metadata() 재사용으로 중복 stat 및 후속 크기 조회 제거
+        let (modified_at, size_bytes) = entry
+            .metadata()
             .ok()
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
+            .map(|m| {
+                let mtime = m
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                (mtime, m.len())
+            })
+            .unwrap_or((0, 0));
 
-        if let Err(e) = insert_stmt.execute(params![path_str.as_ref(), modified_at]) {
+        if let Err(e) = insert_stmt.execute(params![
+            path_str.as_ref(),
+            modified_at,
+            i64::try_from(size_bytes).unwrap_or(i64::MAX)
+        ]) {
             tracing::warn!("Failed to insert FS path into temp table: {}", e);
             continue 'walk;
         }
@@ -180,20 +210,22 @@ pub fn sync_folder_fts(
     conn.execute_batch("COMMIT")
         .map_err(|e| IndexError::DbError(e.to_string()))?;
 
-    // 2. SQL diff: 추가/수정 대상 파일
-    //    LEFT JOIN files → DB에 없거나(is_new) modified_at 불일치(수정됨)
+    // 2. SQL diff: 추가/수정 대상 파일 (크기 포함 조회로 후속 p.metadata() 제거)
     let mut update_stmt = conn
         .prepare(
-            "SELECT t.path FROM _sync_fs t \
+            "SELECT t.path, t.size FROM _sync_fs t \
              LEFT JOIN files f ON t.path = f.path \
              WHERE f.path IS NULL OR t.modified_at != f.modified_at",
         )
         .map_err(|e| IndexError::DbError(e.to_string()))?;
-    let to_update: Vec<PathBuf> = update_stmt
-        .query_map([], |row| row.get::<_, String>(0))
+    let to_update: Vec<(PathBuf, u64)> = update_stmt
+        .query_map([], |row| {
+            let p: String = row.get(0)?;
+            let sz: i64 = row.get(1)?;
+            Ok((PathBuf::from(p), sz.max(0) as u64))
+        })
         .map_err(|e| IndexError::DbError(e.to_string()))?
         .filter_map(|r| r.ok())
-        .map(PathBuf::from)
         .collect();
     drop(update_stmt);
 
@@ -227,9 +259,11 @@ pub fn sync_folder_fts(
     // 임시 테이블 정리
     let _ = conn.execute_batch("DROP TABLE IF EXISTS _sync_fs");
 
-    // 파싱 가능 / 메타데이터 전용 분리
+    // 파싱 가능 / 메타데이터 전용 분리 (이미 stat 한 size 재사용)
     let has_ocr = ocr_engine.is_some();
-    let (to_index, to_metadata): (Vec<_>, Vec<_>) = to_update.into_iter().partition(|p| {
+    let mut to_index: Vec<PathBuf> = Vec::new();
+    let mut to_metadata: Vec<PathBuf> = Vec::new();
+    for (p, size_bytes) in to_update {
         let ext = p
             .extension()
             .and_then(|e| e.to_str())
@@ -237,18 +271,14 @@ pub fn sync_folder_fts(
             .to_lowercase();
         let is_supported = SUPPORTED_EXTENSIONS.contains(&ext.as_str());
         let is_ocr_image = has_ocr && OCR_IMAGE_EXTENSIONS.contains(&ext.as_str());
-        if !is_supported && !is_ocr_image {
-            return false;
+        if (is_supported || is_ocr_image)
+            && (max_file_size_bytes == 0 || size_bytes <= max_file_size_bytes)
+        {
+            to_index.push(p);
+        } else {
+            to_metadata.push(p);
         }
-        if max_file_size_bytes > 0 {
-            if let Ok(meta) = p.metadata() {
-                if meta.len() > max_file_size_bytes {
-                    return false;
-                }
-            }
-        }
-        true
-    });
+    }
 
     let added_count = to_index.len();
     let metadata_count = to_metadata.len();
@@ -263,33 +293,46 @@ pub fn sync_folder_fts(
         unchanged
     );
 
-    // 4. 삭제 처리 — 스캔에 없다고 다 지우지 않는다. 폴더 스캔은 읽기 오류(권한 거부·잠깐 끊긴
-    // 네트워크 공유)를 건너뛰어 그 아래 파일도 후보에 들어온다. 없다고 확인된 파일만 지운다
-    // (앱 시작 정리 prune 과 같은 기준). 윈도우 경로 패턴 수리로 삭제 감지가 처음 실제로 돈다.
+    // 4. 삭제 처리 — 배치 트랜잭션으로 묶어 N회 fsync → 1회 fsync.
+    //    confirmed_missing 통과한 파일만 제거한다.
     let mut deleted = 0;
-    for path in &to_delete {
-        if cancel_flag.load(Ordering::Acquire) {
-            break;
-        }
-        if !crate::utils::confirmed_missing(Path::new(path)) {
-            continue;
-        }
-        // 벡터를 먼저 제거 — watcher 삭제 경로(manager.rs)와 동일. 안 하면 유령 벡터가
-        // 남고, 해제된 chunks.id가 재사용될 때 타 파일 임베딩으로 오귀속된다(이슈 #34 후속).
+    let confirmed_deletes: Vec<&String> = to_delete
+        .iter()
+        .filter(|path| {
+            !cancel_flag.load(Ordering::Acquire) && crate::utils::confirmed_missing(Path::new(path))
+        })
+        .collect();
+    if !confirmed_deletes.is_empty() {
+        // 벡터 제거는 DB 삭제 전에 수행 (chunks.id 재사용 오귀속 방지)
         if let Some(vi) = vector_index.as_deref() {
-            if let Ok(chunk_ids) = db::get_chunk_ids_for_path(conn, path) {
-                for chunk_id in chunk_ids {
-                    if let Err(e) = vi.remove(chunk_id) {
-                        tracing::debug!("Failed to remove vector {}: {}", chunk_id, e);
+            for path in &confirmed_deletes {
+                if let Ok(chunk_ids) = db::get_chunk_ids_for_path(conn, path) {
+                    for chunk_id in chunk_ids {
+                        if let Err(e) = vi.remove(chunk_id) {
+                            tracing::debug!("Failed to remove vector {}: {}", chunk_id, e);
+                        }
                     }
                 }
             }
         }
-        if let Err(e) = db::delete_file(conn, path) {
-            tracing::warn!("Failed to delete stale file {}: {}", path, e);
-        } else {
-            deleted += 1;
+        let _ = conn.execute_batch("BEGIN IMMEDIATE");
+        let mut del_batch = 0usize;
+        for path in &confirmed_deletes {
+            if cancel_flag.load(Ordering::Acquire) {
+                break;
+            }
+            if let Err(e) = db::delete_file_no_tx(conn, path) {
+                tracing::warn!("Failed to delete stale file {}: {}", path, e);
+            } else {
+                deleted += 1;
+                del_batch += 1;
+                if del_batch >= TRANSACTION_BATCH_SIZE {
+                    let _ = conn.execute_batch("COMMIT; BEGIN IMMEDIATE");
+                    del_batch = 0;
+                }
+            }
         }
+        let _ = conn.execute_batch("COMMIT");
     }
 
     // 4.5 메타데이터 전용 파일 저장
@@ -830,5 +873,37 @@ mod sync_delete_tests {
             "읽지 못한 폴더의 문서가 지워졌다: {paths:?}"
         );
         assert!(!paths.iter().any(|p| p.ends_with("gone.txt")));
+    }
+
+    #[test]
+    fn sync_respects_gitignore_system_files_and_batches_deletes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("build_out")).unwrap();
+        std::fs::write(root.join(".gitignore"), "build_out/\n*.ignored.txt\n").unwrap();
+        std::fs::write(root.join("keep1.txt"), "정상 문서 1").unwrap();
+        std::fs::write(root.join("keep2.txt"), "정상 문서 2").unwrap();
+        std::fs::write(root.join("skip.ignored.txt"), "무시 대상").unwrap();
+        std::fs::write(root.join("build_out").join("gen.txt"), "빌드 산출물").unwrap();
+        std::fs::write(root.join(".DS_Store"), "mac meta").unwrap();
+
+        let db_path = tmp.path().join("sync_ignore.db");
+        crate::db::init_database(&db_path).unwrap();
+        let conn = crate::db::get_connection(&db_path).unwrap();
+
+        let r1 = sync(&conn, &root);
+        let paths = indexed_paths(&conn);
+        assert_eq!(r1.added, 2, "keep1/keep2 만 색인돼야 함: {paths:?}");
+        assert!(!paths.iter().any(|p| p.contains("ignored")));
+        assert!(!paths.iter().any(|p| p.contains("build_out")));
+        assert!(!paths.iter().any(|p| p.contains(".DS_Store")));
+
+        // 두 파일 동시 삭제 → 단일 배치 트랜잭션 삭제 검증
+        std::fs::remove_file(root.join("keep1.txt")).unwrap();
+        std::fs::remove_file(root.join("keep2.txt")).unwrap();
+        let r2 = sync(&conn, &root);
+        assert_eq!(r2.deleted, 2);
+        assert!(indexed_paths(&conn).is_empty());
     }
 }

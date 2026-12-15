@@ -212,6 +212,45 @@ impl TextTokenizer for LinderaKoTokenizer {
         }
     }
 
+    fn tokenize_fts_extra(&self, text: &str) -> Vec<String> {
+        // 비한글 텍스트는 원문 자체가 FTS5 unicode61 에 그대로 색인되므로 추가 토큰 불필요
+        if !Self::contains_korean(text) {
+            return Vec::new();
+        }
+
+        // 원문에 이미 존재하는 어절은 seen 에만 등록해 FTS5 이중 색인을 제거한다.
+        // 구두점만 양끝에 붙은 어절(예: "(고용보험료),")도 unicode61 이 구두점을 제거하므로
+        // 중복 추가할 필요가 없다. 내부에 특수문자가 섞인 경우(예: "A-B")만 보수적으로 제외하지 않는다.
+        let mut seen = std::collections::HashSet::new();
+        for word in text.split_whitespace() {
+            let trimmed = word.trim_matches(|c: char| {
+                !c.is_ascii_alphanumeric() && !('\u{AC00}'..='\u{D7AF}').contains(&c)
+            });
+            if !trimmed.is_empty()
+                && trimmed
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || ('\u{AC00}'..='\u{D7AF}').contains(&c))
+            {
+                seen.insert(trimmed.to_string());
+            }
+        }
+
+        let mut extra = Vec::new();
+        if let Ok(tokenizer) = self.tokenizer.lock() {
+            if let Ok(tokens) = tokenizer.tokenize(text) {
+                for token in tokens {
+                    let surface = token.surface.as_ref();
+                    if surface.chars().count() >= 2 && !seen.contains(surface) {
+                        let owned = surface.to_string();
+                        seen.insert(owned.clone());
+                        extra.push(owned);
+                    }
+                }
+            }
+        }
+        extra
+    }
+
     fn tokenize_query(&self, query: &str) -> String {
         // 어절 AND + 형태소 OR 방식
         // "고용보험료 부과" → ("고용보험료"* OR "고용" OR "보험료") AND "부과"*
@@ -561,5 +600,47 @@ mod tests {
         println!("nouns: {:?}", nouns);
         assert!(nouns.contains(&"1종".to_string()), "숫자+한글 복합어 보존");
         assert!(nouns.iter().any(|n| n.contains("운전")));
+    }
+
+    #[test]
+    fn test_tokenize_fts_extra_skips_non_korean() {
+        let tok = LinderaKoTokenizer::new().unwrap();
+        let extra = tok.tokenize_fts_extra("Quarterly revenue report 2026 Q1 EBITDA +12.4%");
+        assert!(
+            extra.is_empty(),
+            "비한글 청크는 추가 FTS 토큰이 0개여야 한다: {:?}",
+            extra
+        );
+    }
+
+    #[test]
+    fn test_tokenize_fts_extra_omits_original_words_and_preserves_sub_morphemes() {
+        let tok = LinderaKoTokenizer::new().unwrap();
+        let text = "고용보험료 부과 기준 및 사업장 안전보건관리책임자 점검 결과";
+        let full = tok.tokenize(text);
+        let extra = tok.tokenize_fts_extra(text);
+
+        // 원문 그대로 존재하는 순수 어절은 extra 에서 중복 제거
+        assert!(
+            !extra.contains(&"고용보험료".to_string()),
+            "원문 어절 중복 제거 필요: {:?}",
+            extra
+        );
+        assert!(!extra.contains(&"사업장".to_string()));
+        assert!(!extra.contains(&"결과".to_string()));
+
+        // 복합어 분해 형태소는 검색 재현율을 위해 반드시 포함
+        assert!(
+            extra.contains(&"고용".to_string()) || extra.contains(&"보험료".to_string()),
+            "복합어 형태소가 누락됨: {:?}",
+            extra
+        );
+        // 전체 대비 FTS 추가 토큰 수가 유의미하게 감소해야 함
+        assert!(
+            extra.len() < full.len(),
+            "extra({}) < full({}) 여야 한다",
+            extra.len(),
+            full.len()
+        );
     }
 }

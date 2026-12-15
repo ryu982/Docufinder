@@ -188,8 +188,9 @@ function AiAnswerPanel({ answer, isStreaming, analysis, error, onReset, currentQ
                     {onExampleClick ? (
                       <button
                         type="button"
+                        disabled={isStreaming}
                         onClick={() => onExampleClick(ex)}
-                        className="w-full text-left text-sm leading-snug px-1.5 py-0.5 -mx-1.5 rounded text-[var(--color-text-muted)] hover:text-[var(--color-accent-ai)] hover:bg-[var(--color-bg-tertiary)] transition-colors"
+                        className="w-full text-left text-sm leading-snug px-1.5 py-0.5 -mx-1.5 rounded text-[var(--color-text-muted)] hover:text-[var(--color-accent-ai)] hover:bg-[var(--color-bg-tertiary)] transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                       >
                         "{ex}"
                       </button>

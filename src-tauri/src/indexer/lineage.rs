@@ -202,29 +202,26 @@ pub fn assign_for_file(
     let lid = compute_lineage_id(&stem, &parent);
     let label = extract_version_label(name);
 
-    // 현재 그룹의 기존 canonical 찾기 (open_count 포함)
+    // 현재 그룹의 기존 canonical 찾기 (open_count 포함, prepare_cached로 핫패스 컴파일 제거)
     let existing_canonical: Option<(i64, String, Option<i64>, i64)> = conn
-        .query_row(
+        .prepare_cached(
             "SELECT id, name, modified_at, COALESCE(open_count, 0) FROM files
              WHERE lineage_id = ?1 AND lineage_role = 'canonical' AND id != ?2
              LIMIT 1",
-            params![lid, file_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        )
+        )?
+        .query_row(params![lid, file_id], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
         .ok();
 
-    // 새 파일의 open_count 조회 (이미 DB에 있을 수 있음)
-    let new_open_count: i64 = conn
-        .query_row(
-            "SELECT COALESCE(open_count, 0) FROM files WHERE id = ?1",
-            [file_id],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
-
-    let new_score = canonical_score(name, modified_at, new_open_count);
+    // 단일 버전 파일(95%+)은 경쟁 상대가 없으므로 open_count 조회와 점수 계산(중복 regex)을 생략한다.
     let (role, demote_id) = match existing_canonical {
         Some((eid, ename, emod, eopen)) => {
+            let new_open_count: i64 = conn
+                .prepare_cached("SELECT COALESCE(open_count, 0) FROM files WHERE id = ?1")?
+                .query_row([file_id], |r| r.get(0))
+                .unwrap_or(0);
+            let new_score = canonical_score(name, modified_at, new_open_count);
             let old_score = canonical_score(&ename, emod, eopen);
             if new_score > old_score {
                 ("canonical", Some(eid))
@@ -235,18 +232,16 @@ pub fn assign_for_file(
         None => ("canonical", None),
     };
 
-    conn.execute(
+    conn.prepare_cached(
         "UPDATE files
          SET stem_norm = ?1, lineage_id = ?2, lineage_role = ?3, version_label = ?4
          WHERE id = ?5",
-        params![stem, lid, role, label, file_id],
-    )?;
+    )?
+    .execute(params![stem, lid, role, label, file_id])?;
 
     if let Some(eid) = demote_id {
-        conn.execute(
-            "UPDATE files SET lineage_role = 'version' WHERE id = ?1",
-            params![eid],
-        )?;
+        conn.prepare_cached("UPDATE files SET lineage_role = 'version' WHERE id = ?1")?
+            .execute(params![eid])?;
     }
 
     Ok(())

@@ -5,10 +5,28 @@
 use super::{GenerateConfig, LlmProvider, LlmResponse};
 use std::io::BufRead;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::LazyLock;
 use std::time::Duration;
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const SEND_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const RECV_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
 const READ_TIMEOUT: Duration = Duration::from_secs(120);
+const GLOBAL_TIMEOUT: Duration = Duration::from_secs(150);
+
+/// 프로세스 전역 keep-alive HTTP 에이전트 (TCP/TLS 세션 재사용으로 매 호출 핸드셰이크 제거)
+static GEMINI_AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
+    let config = ureq::Agent::config_builder()
+        .timeout_resolve(Some(RESOLVE_TIMEOUT))
+        .timeout_connect(Some(CONNECT_TIMEOUT))
+        .timeout_send_request(Some(SEND_REQUEST_TIMEOUT))
+        .timeout_recv_response(Some(RECV_RESPONSE_TIMEOUT))
+        .timeout_recv_body(Some(READ_TIMEOUT))
+        .timeout_global(Some(GLOBAL_TIMEOUT))
+        .build();
+    ureq::Agent::new_with_config(config)
+});
 
 /// Gemini API 클라이언트 (stateless — 요청마다 Settings에서 생성)
 pub struct GeminiClient {
@@ -28,32 +46,74 @@ impl GeminiClient {
         )
     }
 
-    fn build_agent(&self) -> ureq::Agent {
-        let config = ureq::Agent::config_builder()
-            .timeout_connect(Some(CONNECT_TIMEOUT))
-            .timeout_recv_body(Some(READ_TIMEOUT))
-            .build();
-        ureq::Agent::new_with_config(config)
+    fn agent() -> &'static ureq::Agent {
+        &GEMINI_AGENT
     }
 
-    fn build_request_body(prompt: &str, config: &GenerateConfig) -> serde_json::Value {
-        serde_json::json!({
+    /// `thinkingConfig.thinkingBudget` 를 안전하게 지원하는 모델 판별.
+    ///
+    /// Gemini 2.5 Flash 계열(`gemini-2.5-flash`, `gemini-2.5-flash-lite`)은
+    /// `thinkingBudget: 0` 을 공식 지원한다. Pro / 미지원 모델에서 HTTP 400 을
+    /// 유발하지 않도록 지원이 확인된 Flash 계열에만 적용한다.
+    fn supports_thinking_budget(model: &str) -> bool {
+        let lower = model.to_ascii_lowercase();
+        lower.starts_with("gemini-2.5-flash")
+    }
+
+    fn build_request_body(model: &str, prompt: &str, config: &GenerateConfig) -> serde_json::Value {
+        let mut generation_config = serde_json::json!({
+            "temperature": config.temperature,
+            "maxOutputTokens": config.max_tokens,
+        });
+
+        if let Some(budget) = config.thinking_budget {
+            if Self::supports_thinking_budget(model) {
+                generation_config["thinkingConfig"] = serde_json::json!({
+                    "thinkingBudget": budget
+                });
+            }
+        }
+
+        let mut body = serde_json::json!({
             "contents": [{
+                "role": "user",
                 "parts": [{ "text": prompt }]
             }],
-            "generationConfig": {
-                "temperature": config.temperature,
-                "maxOutputTokens": config.max_tokens,
+            "generationConfig": generation_config,
+        });
+
+        if let Some(ref sys) = config.system_prompt {
+            if !sys.is_empty() {
+                body["systemInstruction"] = serde_json::json!({
+                    "parts": [{ "text": sys }]
+                });
             }
-        })
+        }
+
+        body
+    }
+
+    /// candidates[0].content.parts 에서 사고(thought=true) 파트를 제외하고 모든 텍스트 조각을 추출.
+    ///
+    /// Thinking 모델은 `parts[0]` 에 `{"thought": true, "text": "..."}` 를 두고
+    /// 실제 답변을 `parts[1]` 이후에 실어 보내므로 `parts[0]` 고정 접근은 빈 응답 버그를 유발한다.
+    fn extract_non_thought_texts(json: &serde_json::Value) -> Vec<&str> {
+        json["candidates"][0]["content"]["parts"]
+            .as_array()
+            .map(|parts| {
+                parts
+                    .iter()
+                    .filter(|p| p["thought"].as_bool() != Some(true))
+                    .filter_map(|p| p["text"].as_str())
+                    .filter(|t| !t.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// JSON 응답에서 텍스트 + 토큰 사용량 추출
     fn parse_response(json: &serde_json::Value) -> Result<LlmResponse, String> {
-        let text = json["candidates"][0]["content"]["parts"][0]["text"]
-            .as_str()
-            .unwrap_or("")
-            .to_string();
+        let text = Self::extract_non_thought_texts(json).concat();
 
         if text.is_empty() {
             if let Some(err) = json["error"]["message"].as_str() {
@@ -105,10 +165,9 @@ impl GeminiClient {
 impl LlmProvider for GeminiClient {
     fn generate(&self, prompt: &str, config: &GenerateConfig) -> Result<LlmResponse, String> {
         let url = format!("{}:generateContent", self.base_url());
-        let agent = self.build_agent();
-        let body = Self::build_request_body(prompt, config);
+        let body = Self::build_request_body(&self.model, prompt, config);
 
-        let mut response = agent
+        let mut response = Self::agent()
             .post(&url)
             .header("x-goog-api-key", &self.api_key)
             .send_json(&body)
@@ -130,10 +189,9 @@ impl LlmProvider for GeminiClient {
         cancel: &AtomicBool,
     ) -> Result<LlmResponse, String> {
         let url = format!("{}:streamGenerateContent?alt=sse", self.base_url());
-        let agent = self.build_agent();
-        let body = Self::build_request_body(prompt, config);
+        let body = Self::build_request_body(&self.model, prompt, config);
 
-        let response = agent
+        let response = Self::agent()
             .post(&url)
             .header("x-goog-api-key", &self.api_key)
             .send_json(&body)
@@ -186,12 +244,10 @@ impl LlmProvider for GeminiClient {
                     break;
                 }
 
-                // 3) 정상 텍스트 토큰
-                if let Some(text) = json["candidates"][0]["content"]["parts"][0]["text"].as_str() {
-                    if !text.is_empty() {
-                        on_token(text);
-                        full_text.push_str(text);
-                    }
+                // 3) 정상 텍스트 토큰 (thought 파트 제외, 복수 파트 순회)
+                for text in Self::extract_non_thought_texts(&json) {
+                    on_token(text);
+                    full_text.push_str(text);
                 }
 
                 // 4) finishReason — STOP/MAX_TOKENS 는 정상 종료, 그 외는 에러.
@@ -293,5 +349,52 @@ mod tests {
         let json = serde_json::json!({"candidates": []});
         let err = GeminiClient::parse_response(&json).unwrap_err();
         assert!(err.contains("생성되지"), "got: {err}");
+    }
+
+    #[test]
+    fn parse_response_skips_thought_parts_and_concatenates_non_thought() {
+        let json = serde_json::json!({
+            "candidates": [{
+                "content": {
+                    "parts": [
+                        {"thought": true, "text": "내부 추론 내용"},
+                        {"text": "핵심 "},
+                        {"text": "요약입니다."}
+                    ]
+                }
+            }]
+        });
+        let r = GeminiClient::parse_response(&json).unwrap();
+        assert_eq!(r.text, "핵심 요약입니다.");
+    }
+
+    #[test]
+    fn build_request_body_emits_system_instruction_and_gates_thinking_budget() {
+        let cfg = GenerateConfig {
+            temperature: 0.2,
+            max_tokens: 512,
+            system_prompt: Some("시스템 규칙".to_string()),
+            thinking_budget: Some(0),
+        };
+
+        // gemini-2.5-flash: thinkingBudget: 0 + systemInstruction 모두 포함
+        let flash_body = GeminiClient::build_request_body("gemini-2.5-flash", "문서 본문", &cfg);
+        assert_eq!(
+            flash_body["systemInstruction"]["parts"][0]["text"],
+            "시스템 규칙"
+        );
+        assert_eq!(
+            flash_body["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+            0
+        );
+        assert_eq!(flash_body["contents"][0]["parts"][0]["text"], "문서 본문");
+
+        // gemini-2.5-pro: thinkingBudget: 0 미전송 (400 오류 방지)
+        let pro_body = GeminiClient::build_request_body("gemini-2.5-pro", "문서 본문", &cfg);
+        assert!(pro_body["generationConfig"]["thinkingConfig"].is_null());
+        assert_eq!(
+            pro_body["systemInstruction"]["parts"][0]["text"],
+            "시스템 규칙"
+        );
     }
 }

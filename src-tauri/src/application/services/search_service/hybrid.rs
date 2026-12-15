@@ -46,6 +46,24 @@ fn vector_chunk_passes_operators(chunk: &db::ChunkInfo, op: &query_syntax::Opera
     true
 }
 
+#[derive(Debug, Clone, Copy)]
+struct HybridSearchOptions {
+    /// RAG 전용 경량 경로: UI 스니펫/하이라이트 파싱, ONNX 문장 재임베딩(`enrich_semantic_results`),
+    /// `total_chunks`/`garbled` DB 조회를 생략한다.
+    for_rag: bool,
+    /// `lineage_id`/`lineage_role` 조회가 필요한지 여부 (`group_versions` 활성 시만 true)
+    need_lineage: bool,
+}
+
+impl Default for HybridSearchOptions {
+    fn default() -> Self {
+        Self {
+            for_rag: false,
+            need_lineage: true,
+        }
+    }
+}
+
 impl SearchService {
     /// 하이브리드 검색 (FTS5 키워드 + usearch 벡터 + RRF 병합)
     pub fn search_hybrid(
@@ -63,6 +81,39 @@ impl SearchService {
         )
     }
 
+    /// RAG 전용 경량 하이브리드 검색.
+    ///
+    /// - `file_type` 필터를 SQL `MetaFilter` 와 벡터 후처리에 직접 반영해 불필요한 후보를 조기 제거한다.
+    /// - UI 전용 작업(`ensure_keyword_in_snippet` / `parse_highlight_ranges` / `enrich_semantic_results`
+    ///   문장별 ONNX 재임베딩 / `enrich_total_chunks` / `enrich_garbled`)을 생략해 RAG 검색 지연을 크게 줄인다.
+    /// - `need_lineage` 가 false(`group_versions=false`)이면 lineage DB 조회도 생략한다.
+    #[cfg(any(feature = "online", test))]
+    pub fn search_hybrid_for_rag(
+        &self,
+        query: &str,
+        max_results: usize,
+        folder_scope: Option<&str>,
+        file_type: Option<&str>,
+        need_lineage: bool,
+    ) -> AppResult<SearchResponse> {
+        let mut filter = fts::MetaFilter::default();
+        if let Some(ft) = file_type.map(str::trim).filter(|s| !s.is_empty()) {
+            filter.file_types = file_type_extensions(&ft.to_lowercase());
+        }
+        self.search_hybrid_impl(
+            query,
+            None,
+            max_results,
+            folder_scope,
+            KeywordMode::And,
+            &filter,
+            HybridSearchOptions {
+                for_rag: true,
+                need_lineage,
+            },
+        )
+    }
+
     /// 하이브리드 검색 — 검색 모드 + 메타 필터 지정
     ///
     /// 메타 필터(날짜·파일타입)는 FTS 단계에 SQL 로 적용해 키워드+필터 질의가
@@ -76,7 +127,15 @@ impl SearchService {
         mode: KeywordMode,
         filter: &fts::MetaFilter,
     ) -> AppResult<SearchResponse> {
-        self.search_hybrid_impl(query, None, max_results, folder_scope, mode, filter)
+        self.search_hybrid_impl(
+            query,
+            None,
+            max_results,
+            folder_scope,
+            mode,
+            filter,
+            HybridSearchOptions::default(),
+        )
     }
 
     /// 하이브리드 검색 — 인라인 연산자 지원 (v3.0.0)
@@ -100,6 +159,7 @@ impl SearchService {
                 folder_scope,
                 mode,
                 &fts::MetaFilter::default(),
+                HybridSearchOptions::default(),
             );
         }
 
@@ -108,9 +168,18 @@ impl SearchService {
             file_types: op.ext_filters.clone(),
             path_contains: op.path_filters.clone(),
         };
-        self.search_hybrid_impl(query, Some(&op), max_results, folder_scope, mode, &filter)
+        self.search_hybrid_impl(
+            query,
+            Some(&op),
+            max_results,
+            folder_scope,
+            mode,
+            &filter,
+            HybridSearchOptions::default(),
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn search_hybrid_impl(
         &self,
         query: &str,
@@ -119,6 +188,7 @@ impl SearchService {
         folder_scope: Option<&str>,
         mode: KeywordMode,
         filter: &fts::MetaFilter,
+        opts: HybridSearchOptions,
     ) -> AppResult<SearchResponse> {
         let start = Instant::now();
         let use_tokenizer = self.tokenizer.is_some();
@@ -276,10 +346,18 @@ impl SearchService {
                         &fts_r.content,
                         &fts_r.snippet,
                     );
-                    let improved =
-                        ensure_keyword_in_snippet(&fts_r.snippet, &fts_r.content, &display_query);
-                    let content_preview = strip_highlight_markers(&improved);
-                    let highlight_ranges = parse_highlight_ranges(&improved);
+                    let (content_preview, highlight_ranges, snippet) = if opts.for_rag {
+                        (String::new(), Vec::new(), None)
+                    } else {
+                        let improved = ensure_keyword_in_snippet(
+                            &fts_r.snippet,
+                            &fts_r.content,
+                            &display_query,
+                        );
+                        let content_preview = strip_highlight_markers(&improved);
+                        let highlight_ranges = parse_highlight_ranges(&improved);
+                        (content_preview, highlight_ranges, Some(improved))
+                    };
 
                     Some(SearchResult {
                         file_path: fts_r.file_path.clone(),
@@ -294,7 +372,7 @@ impl SearchService {
                         page_number,
                         start_offset: fts_r.start_offset,
                         location_hint: fts_r.location_hint.clone(),
-                        snippet: Some(improved),
+                        snippet,
                         modified_at: fts_r.modified_at,
                         size: None,
                         has_hwp_pair: false,
@@ -310,6 +388,16 @@ impl SearchService {
                         if !matches_folder_scope(&chunk.file_path, folder_scope) {
                             return None;
                         }
+                        if opts.for_rag && !filter.file_types.is_empty() {
+                            let lower_name = chunk.file_name.to_lowercase();
+                            if !filter
+                                .file_types
+                                .iter()
+                                .any(|ext| lower_name.ends_with(&format!(".{}", ext)))
+                            {
+                                return None;
+                            }
+                        }
                         // 연산자 검색: 벡터 전용 히트에도 ext/path/날짜/제외 조건 적용
                         if let Some(o) = op {
                             if !vector_chunk_passes_operators(chunk, o) {
@@ -320,7 +408,11 @@ impl SearchService {
                             file_path: chunk.file_path.clone(),
                             file_name: chunk.file_name.clone(),
                             chunk_index: chunk.chunk_index,
-                            content_preview: truncate_preview(&chunk.content, 200),
+                            content_preview: if opts.for_rag {
+                                String::new()
+                            } else {
+                                truncate_preview(&chunk.content, 200)
+                            },
                             // RAG 경로가 full_content 를 그대로 LLM 컨텍스트로 보내기 때문에
                             // vector-only 히트도 원문을 채워야 한다. 비워두면 200자 preview 로
                             // 폴백되어 의미 검색이 찾아낸 핵심 증거가 잘린 채 전달된다.
@@ -375,25 +467,31 @@ impl SearchService {
         // — 요청 상한으로 절단 (RRF 정렬 후이므로 상위권 유지). enrichment 비용도 절감.
         results.truncate(max_results);
 
-        // 시맨틱 enrichment
-        if let Some(qe) = query_embedding.as_ref() {
-            if let Err(e) = self.enrich_semantic_results(&mut results, qe) {
-                tracing::warn!("Hybrid semantic enrichment failed: {}", e);
+        if !opts.for_rag {
+            // 시맨틱 enrichment (UI 스니펫 문장 하이라이트용 — RAG 에서는 미사용)
+            if let Some(qe) = query_embedding.as_ref() {
+                if let Err(e) = self.enrich_semantic_results(&mut results, qe) {
+                    tracing::warn!("Hybrid semantic enrichment failed: {}", e);
+                }
             }
+
+            enrich_total_chunks(&conn, &mut results);
+            enrich_lineage_info(&conn, &mut results);
+            enrich_garbled(&conn, &mut results);
+        } else if opts.need_lineage {
+            enrich_lineage_info(&conn, &mut results);
         }
 
-        enrich_total_chunks(&conn, &mut results);
-        enrich_lineage_info(&conn, &mut results);
-        enrich_garbled(&conn, &mut results);
         let total_count = results.len();
         let search_time_ms = start.elapsed().as_millis() as u64;
 
         tracing::debug!(
-            "Hybrid search '{}': {} results in {}ms (tokenizer={})",
+            "Hybrid search '{}': {} results in {}ms (tokenizer={}, for_rag={})",
             query,
             total_count,
             search_time_ms,
-            use_tokenizer
+            use_tokenizer,
+            opts.for_rag
         );
 
         Ok(SearchResponse {
@@ -404,7 +502,7 @@ impl SearchService {
         })
     }
 
-    /// 단일 파일 내부 하이브리드 검색.
+    /// 단일 파일 내부 하이브리드 검색 (파일 QA 전용 경량 경로).
     ///
     /// 전역 top-N 에서 파일 필터를 거는 방식은 큰 문서의 관련 청크가 전역 랭킹 밖으로
     /// 밀려날 때 파일 QA 품질을 떨어뜨린다. 이 메서드는 처음부터 `f.path = ?` 로
@@ -413,6 +511,7 @@ impl SearchService {
     /// 벡터 검색은 단일 파일 문맥에서는 파일 내 모든 청크가 이미 주제적으로 관련되어
     /// 있고, chunk_index 기반 순차 보충이 맥락 연속성을 보장하므로 여기선 사용하지
     /// 않는다 (vector_index 는 전역 top-N 만 반환하여 file-scoped recall 을 보장하지 못함).
+    #[cfg(any(feature = "online", test))]
     pub fn search_hybrid_in_file(
         &self,
         query: &str,
@@ -433,7 +532,9 @@ impl SearchService {
         )
         .map_err(|e| AppError::SearchFailed(e.to_string()))?;
 
-        let mut results: Vec<SearchResult> = fts_results
+        // 파일 QA 경로는 full_content/chunk_index/page_number/location_hint 만 사용하므로
+        // 스니펫 하이라이트 파싱과 total_chunks/garbled DB 조회를 생략한다.
+        let results: Vec<SearchResult> = fts_results
             .iter()
             .map(|fts_r| {
                 let page_number = interpolate_page_from_snippet(
@@ -442,24 +543,21 @@ impl SearchService {
                     &fts_r.content,
                     &fts_r.snippet,
                 );
-                let improved = ensure_keyword_in_snippet(&fts_r.snippet, &fts_r.content, query);
-                let content_preview = strip_highlight_markers(&improved);
-                let highlight_ranges = parse_highlight_ranges(&improved);
 
                 SearchResult {
                     file_path: fts_r.file_path.clone(),
                     file_name: fts_r.file_name.clone(),
                     chunk_index: fts_r.chunk_index,
-                    content_preview,
+                    content_preview: String::new(),
                     full_content: fts_r.content.clone(),
                     score: fts_r.score,
                     confidence: 0,
                     match_type: MatchType::Keyword,
-                    highlight_ranges,
+                    highlight_ranges: vec![],
                     page_number,
                     start_offset: fts_r.start_offset,
                     location_hint: fts_r.location_hint.clone(),
-                    snippet: Some(improved),
+                    snippet: None,
                     modified_at: fts_r.modified_at,
                     size: None,
                     has_hwp_pair: false,
@@ -473,8 +571,6 @@ impl SearchService {
             })
             .collect();
 
-        enrich_total_chunks(&conn, &mut results);
-        enrich_garbled(&conn, &mut results);
         let total_count = results.len();
         let search_time_ms = start.elapsed().as_millis() as u64;
 
@@ -484,5 +580,91 @@ impl SearchService {
             search_time_ms,
             search_mode: "hybrid_in_file".to_string(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_hybrid_for_rag_pushes_down_file_type_and_skips_ui_enrichment() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("rag_hybrid.db");
+        db::init_database(&db_path).unwrap();
+        let conn = db::get_connection(&db_path).unwrap();
+
+        let f_pdf = db::upsert_file_fts_only_with_garbled(
+            &conn,
+            "/docs/budget.pdf",
+            "budget.pdf",
+            "pdf",
+            1000,
+            1_700_000_000,
+            true,
+        )
+        .unwrap();
+        let f_hwp = db::upsert_file_fts_only_with_garbled(
+            &conn,
+            "/docs/budget.hwp",
+            "budget.hwp",
+            "hwp",
+            1000,
+            1_700_000_000,
+            false,
+        )
+        .unwrap();
+
+        db::insert_chunk(
+            &conn,
+            f_pdf,
+            0,
+            "2026년 예산 집행 계획서 PDF 본문입니다.",
+            0,
+            50,
+            Some(1),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        db::insert_chunk(
+            &conn,
+            f_hwp,
+            0,
+            "2026년 예산 집행 계획서 HWP 본문입니다.",
+            0,
+            50,
+            Some(1),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        drop(conn);
+
+        let svc = SearchService::new(db_path, None, None, None, None);
+
+        // hwpx 그룹 필터가 SQL MetaFilter 로 푸시다운되어 .hwp 파일만 반환
+        let resp = svc
+            .search_hybrid_for_rag("예산", 10, None, Some("hwpx"), false)
+            .unwrap();
+        assert_eq!(resp.results.len(), 1);
+        assert_eq!(resp.results[0].file_name, "budget.hwp");
+        // RAG 경량 경로: UI 전용 snippet/preview/highlights/total_chunks/garbled 생략, full_content 유지
+        assert!(resp.results[0].snippet.is_none());
+        assert!(resp.results[0].highlight_ranges.is_empty());
+        assert_eq!(resp.results[0].total_chunks, 0);
+        assert!(resp.results[0].full_content.contains("HWP 본문"));
+
+        // 단일 파일 검색도 경량 경로 검증
+        let file_resp = svc
+            .search_hybrid_in_file("예산", 10, "/docs/budget.pdf")
+            .unwrap();
+        assert_eq!(file_resp.results.len(), 1);
+        assert!(file_resp.results[0].snippet.is_none());
+        assert_eq!(file_resp.results[0].total_chunks, 0);
+        assert!(!file_resp.results[0].garbled);
+        assert!(file_resp.results[0].full_content.contains("PDF 본문"));
     }
 }

@@ -102,49 +102,68 @@ fn try_strip_6digit_date(s: &str) -> Option<String> {
 /// - 정상 케이스: 소문자화 + 공백 통일된 stem
 /// - 결과가 빈 문자열이 되면 원본(확장자 제외)을 lowercase로 반환 (overeager 방어)
 pub fn normalize_stem(filename: &str) -> String {
+    use std::borrow::Cow;
+
     // 1. 확장자 제거 (단, 숨김파일 '.foo' 같은 건 건드리지 않음)
-    let mut s = match filename.rfind('.') {
-        Some(pos) if pos > 0 => filename[..pos].to_string(),
-        _ => filename.to_string(),
+    let original_stem = match filename.rfind('.') {
+        Some(pos) if pos > 0 => &filename[..pos],
+        _ => filename,
     };
 
-    let original_stem = s.clone();
+    let mut s = original_stem.to_string();
 
-    // 2. Prefix 반복 적용 (최대 5회 — 중첩 케이스 대비)
+    // 2. Prefix 반복 적용 (최대 5회 — 중첩 케이스 대비; 매치 시에만 재할당)
     for _ in 0..5 {
-        let before = s.clone();
+        let mut changed = false;
         for re in PREFIX_PATTERNS.iter() {
-            s = re.replace(&s, "").to_string();
+            if let Cow::Owned(replaced) = re.replace(&s, "") {
+                if replaced != s {
+                    s = replaced;
+                    changed = true;
+                }
+            }
         }
-        if s == before {
+        if !changed {
             break;
         }
     }
 
     // 3. Suffix 반복 적용 (최대 5회) — 정규식 + 6자리 날짜 유효성 검사
     for _ in 0..5 {
-        let before = s.clone();
+        let mut changed = false;
         for re in SUFFIX_PATTERNS.iter() {
-            s = re.replace(&s, "").to_string();
+            if let Cow::Owned(replaced) = re.replace(&s, "") {
+                if replaced != s {
+                    s = replaced;
+                    changed = true;
+                }
+            }
         }
         if let Some(trimmed) = try_strip_6digit_date(&s) {
-            s = trimmed;
+            if trimmed != s {
+                s = trimmed;
+                changed = true;
+            }
         }
-        if s == before {
+        if !changed {
             break;
         }
     }
 
     // 4. '+' → 공백 (URL 인코딩 잔재), 공백 정규화, 양끝 trim
-    s = s.replace('+', " ");
-    s = WHITESPACE_NORMALIZE.replace_all(&s, " ").to_string();
-    s = s.trim().to_lowercase();
+    if s.contains('+') {
+        s = s.replace('+', " ");
+    }
+    if let Cow::Owned(ws) = WHITESPACE_NORMALIZE.replace_all(&s, " ") {
+        s = ws;
+    }
+    let normalized = s.trim().to_lowercase();
 
     // 5. Overeager 방어: 전부 제거되어 빈 stem이 되면 원본으로 복귀
-    if s.is_empty() {
+    if normalized.is_empty() {
         return original_stem.trim().to_lowercase();
     }
-    s
+    normalized
 }
 
 /// 버전 라벨 추출 — UI 뱃지에 "최최종", "v3" 등으로 표시하기 위함.

@@ -2,8 +2,11 @@ import { useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { clearSearchCache } from "./useSearch";
+import { clearSummaryCache } from "../components/search/preview/AiSummary";
 import type { ToastType } from "../components/ui/Toast";
 import { getErrorMessage } from "../types/error";
+
+const INCREMENTAL_REFRESH_DEBOUNCE_MS = 800;
 
 interface UseAppEventsOptions {
   query: string;
@@ -16,7 +19,7 @@ interface UseAppEventsOptions {
 
 /**
  * App-level Tauri 이벤트 리스너 관리:
- * - incremental-index-updated: 증분 인덱싱 완료 → 캐시 무효화 + 재검색
+ * - incremental-index-updated: 증분 인덱싱 완료 → 캐시 무효화 + 재검색 (연속 이벤트 디바운스)
  * - model-download-status: 모델 다운로드 상태 → 토스트
  * - indexing-warning: 드라이브 전체·시스템 폴더 인덱싱 안내 → 토스트
  * - db-integrity-warning / probe_kordoc_runtime: 시작 시 진단 → 에러 토스트
@@ -36,12 +39,22 @@ export function useAppEvents({
   });
 
   // 증분 인덱싱 완료 이벤트 — ref 패턴으로 listener를 한 번만 등록 (deps 변경 시 재등록 방지)
+  // 파일 감시기가 연속 이벤트를 쏟아낼 때 상태/벡터/검색 IPC 가 폭주하지 않도록 800ms 디바운스.
   useEffect(() => {
     let unlistenFn: UnlistenFn | null = null;
     let disposed = false; // listen() 이 끝나기 전에 언마운트되면 등록 직후 해제
-    listen<number>("incremental-index-updated", (event) => {
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+    let accumulatedCount = 0;
+
+    const flush = () => {
+      debounceTimer = null;
+      const count = accumulatedCount;
+      accumulatedCount = 0;
+      if (count <= 0) return;
+
       const cb = cbRef.current;
       clearSearchCache();
+      clearSummaryCache();
       void cb.refreshStatus();
       void cb.refreshVectorStatus();
 
@@ -52,15 +65,27 @@ export function useAppEvents({
         if (now - backgroundRefreshToastAtRef.current > 4000) {
           backgroundRefreshToastAtRef.current = now;
           cb.showToast(
-            `${event.payload}개 변경 파일을 반영해 현재 검색 결과를 새로고침했습니다.`,
+            `${count}개 변경 파일을 반영해 현재 검색 결과를 새로고침했습니다.`,
             "info",
             2500
           );
         }
       }
+    };
+
+    listen<number>("incremental-index-updated", (event) => {
+      const n = typeof event.payload === "number" && event.payload > 0 ? event.payload : 0;
+      if (n === 0) return;
+      accumulatedCount += n;
+      if (debounceTimer !== null) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(flush, INCREMENTAL_REFRESH_DEBOUNCE_MS);
     }).then((fn) => { if (disposed) fn(); else unlistenFn = fn; });
 
-    return () => { disposed = true; unlistenFn?.(); };
+    return () => {
+      disposed = true;
+      if (debounceTimer !== null) clearTimeout(debounceTimer);
+      unlistenFn?.();
+    };
   }, []);
 
   // 모델 다운로드 상태 이벤트 — ref 패턴으로 listener 재등록 방지

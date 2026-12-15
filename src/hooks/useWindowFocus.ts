@@ -6,8 +6,8 @@ import { logToBackend } from "../utils/errorLogger";
 const FOCUS_DEBOUNCE_MS = 500;
 
 /// 포커스 복귀 시 sync 트리거 최소 경과 시간 (초).
-/// 너무 자주 alt-tab 하는 사용자가 매번 sync 를 유발하지 않도록 2분 하한.
-const SYNC_ON_FOCUS_MIN_ELAPSED_SECS = 120;
+/// 너무 자주 alt-tab 하는 사용자가 매번 sync 를 유발하지 않도록 10분 하한.
+const SYNC_ON_FOCUS_MIN_ELAPSED_SECS = 600;
 
 /**
  * 윈도우 포커스 복귀 시 검색창 자동 포커스

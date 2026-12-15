@@ -291,30 +291,38 @@ impl AppContainer {
         )
     }
 
-    /// IndexService 생성 - 공유된 vector_worker 사용
+    /// IndexService 생성 - 공유된 vector_worker 사용 (논블로킹: 임베더 동기 로드 안 함)
+    ///
+    /// 상태 조회·FTS 인덱싱·동기화·폴더 제거·취소 등에서 컨테이너 read 락을 쥔 채
+    /// ONNX 모델(106~840MB)을 동기 로드하던 병목을 제거한다. 이미 워밍업된 임베더만 전달한다.
     pub fn index_service(&self) -> IndexService {
+        self.build_index_service(false)
+    }
+
+    /// 명시적 벡터 인덱싱 시작 전용 — 필요 시 임베더를 동기 로드한다.
+    pub fn index_service_with_embedder(&self) -> IndexService {
+        self.build_index_service(true)
+    }
+
+    fn build_index_service(&self, load_embedder: bool) -> IndexService {
         let settings = self.get_settings();
-        // OCR 엔진: WatchManager 와 같이 **셀을 공유**한다 — 여기서 blocking 초기화하지
-        // 않고(근거는 ocr_engine_if_ready 주석), 스냅샷도 뜨지 않는다. 스냅샷으로 넘기면
-        // 워밍업이 몇백 ms 뒤에 끝나도 이 배치는 마지막 파일까지 OCR 없이 돌아, 대량 폴더를
-        // 통째로 다시 인덱싱해야 했다(이슈 #35). 이제 준비되는 즉시 남은 파일부터 걸린다.
         let ocr = if settings.ocr_enabled {
             if self.ocr_engine.get().is_none() {
                 tracing::info!(
                     "OCR 엔진 준비 전 — 워밍업을 걸고 준비되는 대로 인덱싱에 반영합니다"
                 );
-                // 준비 안 됐으면 여기서 워밍업을 걸어둔다 — 안 그러면 시작 시점에
-                // OCR 이 꺼져 있던 세션은 엔진을 만드는 경로가 없어 영영 OCR 없이 돈다.
                 self.spawn_ocr_warmup();
             }
             Some(self.ocr_engine.clone())
         } else {
             None
         };
-        // 임베더: semantic_search_enabled ON일 때만 로드
-        // (OFF면 startup/periodic sync의 index_service 생성 시점에도 ONNX 상주 로드 방지)
         let embedder = if settings.semantic_search_enabled {
-            self.get_embedder().ok()
+            if load_embedder {
+                self.get_embedder().ok()
+            } else {
+                self.embedder_if_ready()
+            }
         } else {
             None
         };

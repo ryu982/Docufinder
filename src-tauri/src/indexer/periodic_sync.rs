@@ -67,7 +67,7 @@ fn is_busy(app: &AppHandle) -> bool {
     false
 }
 
-fn fetch_watched_folders(app: &AppHandle) -> Vec<PathBuf> {
+fn fetch_watched_folders(app: &AppHandle, min_stale_secs: i64) -> Vec<PathBuf> {
     let Some(state) = app.try_state::<RwLock<AppContainer>>() else {
         return Vec::new();
     };
@@ -77,13 +77,27 @@ fn fetch_watched_folders(app: &AppHandle) -> Vec<PathBuf> {
     let Ok(conn) = db::get_connection(&container.db_path) else {
         return Vec::new();
     };
-    let Ok(folders) = db::get_watched_folders(&conn) else {
+    let Ok(folders) = db::get_watched_folders_with_info(&conn) else {
         return Vec::new();
     };
+    let now = now_ts();
     folders
         .into_iter()
-        .filter(|f| Path::new(f).exists())
-        .map(PathBuf::from)
+        .filter(|f| {
+            // 사용자가 취소하거나 실패한 폴더를 백그라운드가 몰래 재인덱싱하지 않도록 completed 만 대상
+            if f.indexing_status != "completed" {
+                return false;
+            }
+            if min_stale_secs > 0 {
+                if let Some(ts) = f.last_synced_at {
+                    if now.saturating_sub(ts) < min_stale_secs {
+                        return false;
+                    }
+                }
+            }
+            Path::new(&f.path).exists()
+        })
+        .map(|f| PathBuf::from(f.path))
         .collect()
 }
 
@@ -99,8 +113,10 @@ fn pause_watching_inner(app: &AppHandle) {
     }
 }
 
-fn resume_watching_inner(app: &AppHandle, db_path: &Path) {
-    crate::db::wal_checkpoint(db_path);
+fn resume_watching_inner(app: &AppHandle, db_path: &Path, should_checkpoint: bool) {
+    if should_checkpoint {
+        crate::db::wal_checkpoint(db_path);
+    }
     let Some(state) = app.try_state::<RwLock<AppContainer>>() else {
         return;
     };
@@ -144,8 +160,16 @@ pub async fn run_sync_all(app: AppHandle, trigger: &'static str) {
         return;
     }
 
-    let folders = fetch_watched_folders(&app);
+    // 포커스 복귀는 최소 5분 이내에 방금 동기화된 폴더는 건너뛴다.
+    let min_stale_secs = if trigger == "focus" { 300 } else { 60 };
+    let folders = fetch_watched_folders(&app, min_stale_secs);
     if folders.is_empty() {
+        // 모든 폴더가 최근에 동기화되어 스킵된 경우에도 last_sync_at 을 갱신해 매 틱 재검사 방지
+        if let Some(state) = app.try_state::<RwLock<AppContainer>>() {
+            if let Ok(container) = state.read() {
+                container.mark_sync_done(now_ts());
+            }
+        }
         return;
     }
 
@@ -227,7 +251,8 @@ pub async fn run_sync_all(app: AppHandle, trigger: &'static str) {
         }
     }
 
-    resume_watching_inner(&app, &db_path);
+    let had_changes = total_added + total_modified + total_deleted > 0;
+    resume_watching_inner(&app, &db_path, had_changes);
 
     // last_sync_at 기록 (성공/실패 무관 — 재시도 스팸 방지)
     if let Some(state) = app.try_state::<RwLock<AppContainer>>() {
@@ -236,7 +261,6 @@ pub async fn run_sync_all(app: AppHandle, trigger: &'static str) {
         }
     }
 
-    let had_changes = total_added + total_modified + total_deleted > 0;
     if had_changes {
         // 파일명 캐시는 sync 가 파일을 추가/삭제했을 때만 재로드
         if let Some(state) = app.try_state::<RwLock<AppContainer>>() {

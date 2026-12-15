@@ -491,7 +491,12 @@ pub fn smart_apply_exclude_filter(r: &SearchResult, exclude: &[String]) -> bool 
     if exclude.is_empty() {
         return true;
     }
-    let content = r.content_preview.to_lowercase();
+    let body = if r.content_preview.is_empty() {
+        &r.full_content
+    } else {
+        &r.content_preview
+    };
+    let content = body.to_lowercase();
     let snippet = r.snippet.as_deref().unwrap_or("").to_lowercase();
     !exclude.iter().any(|term| {
         let lower = term.to_lowercase();

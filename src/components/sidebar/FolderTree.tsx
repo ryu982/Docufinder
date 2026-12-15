@@ -107,16 +107,26 @@ export function FolderTree({ folders, onRemoveFolder, onFoldersChange, onReindex
     fetchFolderInfo();
   }, [folders, fetchFolderInfo, fetchStats]);
 
-  // 증분 인덱싱 완료 시 통계 새로고침 — ref 패턴으로 listener를 한 번만 등록
+  // 증분 인덱싱 완료 시 통계 새로고침 — ref 패턴으로 listener를 한 번만 등록 + 연속 이벤트 800ms 디바운스
   const fetchStatsRef = useRef(fetchStats);
   useEffect(() => { fetchStatsRef.current = fetchStats; });
   useEffect(() => {
     let unlisten: (() => void) | undefined;
     let disposed = false; // listen() 이 끝나기 전에 언마운트되면(사이드바 토글) 등록 직후 해제
-    listen<number>("incremental-index-updated", () => {
-      fetchStatsRef.current();
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    listen<number>("incremental-index-updated", (event) => {
+      if (typeof event.payload === "number" && event.payload <= 0) return;
+      if (timer !== null) clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = null;
+        fetchStatsRef.current();
+      }, 800);
     }).then((fn) => { if (disposed) fn(); else unlisten = fn; });
-    return () => { disposed = true; unlisten?.(); };
+    return () => {
+      disposed = true;
+      if (timer !== null) clearTimeout(timer);
+      unlisten?.();
+    };
   }, []);
 
   // 미완료 폴더 자동 재인덱싱 (앱 재시작 시)

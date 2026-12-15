@@ -42,22 +42,18 @@ const MAX_OCR_IMAGE_WIDTH: u32 = 2000;
 const MAX_OCR_RENDER_HEIGHT: u32 = 10000;
 
 /// 파일 크기 기반 동적 타임아웃 계산
+///
+/// 종전에는 페이지 수를 세려고 타임아웃 스레드 바깥에서 `lopdf::Document::load(path)` 를
+/// 한 번 더 호출해 모든 PDF 를 2중 로드하고 손상 PDF 에서 타임아웃 없이 걸릴 위험이 있었다.
+/// 파일 크기 기반 추정치(평균 ~50KB/쪽 환산, 최소 2초/MB 추가)로 단일 로드만 수행한다.
 fn calc_timeout_secs(path: &Path) -> u64 {
     let file_size_mb = std::fs::metadata(path)
         .map(|m| m.len() as f64 / 1_048_576.0)
         .unwrap_or(0.0);
-    // 페이지 수 반영 — get_pages 1회는 O(N) 로 저렴하다. 실패(암호·손상)·panic 시 0 으로
-    // 폴백해 크기 기반만 쓴다. 이 사전 로드는 spawn 타임아웃 밖이라 catch_unwind 로 감싼다.
-    let page_count = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        lopdf::Document::load(path)
-            .ok()
-            .map(|d| d.get_pages().len())
-            .unwrap_or(0)
-    }))
-    .unwrap_or(0);
+    let estimated_pages = (file_size_mb * 20.0).min(1000.0);
     let timeout = PDF_PARSE_TIMEOUT_BASE_SECS as f64
         + file_size_mb * PDF_PARSE_TIMEOUT_PER_MB
-        + page_count as f64 * PDF_PARSE_TIMEOUT_PER_PAGE;
+        + estimated_pages * PDF_PARSE_TIMEOUT_PER_PAGE;
     (timeout.ceil() as u64).min(PDF_PARSE_TIMEOUT_MAX_SECS)
 }
 

@@ -364,8 +364,19 @@ impl VectorIndex {
     /// Loaded(in-memory) 모드에서 View(mmap) 모드로 전환
     /// 인덱싱 완료 후 호출하여 RAM 회수
     pub fn switch_to_view(&self) -> Result<(), VectorError> {
-        // 먼저 현재 데이터 저장
-        self.save()?;
+        self.switch_to_view_inner(true)
+    }
+
+    /// 이미 방금 `save()` 를 호출한 직후 중복 디스크 쓰기 없이 View(mmap) 모드로 전환.
+    pub fn switch_to_view_without_save(&self) -> Result<(), VectorError> {
+        self.switch_to_view_inner(false)
+    }
+
+    fn switch_to_view_inner(&self, save_first: bool) -> Result<(), VectorError> {
+        if save_first {
+            // 먼저 현재 데이터 저장
+            self.save()?;
+        }
 
         let mut mode = self.mode.write().map_err(|_| VectorError::LockPoisoned)?;
         if *mode == IndexMode::View {
@@ -488,6 +499,11 @@ impl VectorIndex {
 
     /// 벡터 삭제 (원자적 연산)
     pub fn remove(&self, chunk_id: i64) -> Result<(), VectorError> {
+        // 벡터가 존재하지 않으면 mmap View → Loaded 전체 RAM 압축해제를 피하고 즉시 반환
+        if !self.contains_chunk(chunk_id) {
+            return Ok(());
+        }
+
         // View 모드이면 writable로 전환
         self.ensure_writable()?;
 
@@ -879,5 +895,46 @@ mod tests {
         }
         writer.join().unwrap();
         saver.join().unwrap();
+    }
+
+    #[test]
+    fn remove_absent_chunk_preserves_view_mode_without_loading_ram() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vectors.usearch");
+
+        {
+            let vi = VectorIndex::new(&path).unwrap();
+            vi.add(10, &unit_vec(1)).unwrap();
+            vi.add(20, &unit_vec(2)).unwrap();
+            vi.save().unwrap();
+        }
+
+        // 재로드 시 mmap View 모드로 열림
+        let vi = VectorIndex::new(&path).unwrap();
+        assert_eq!(*vi.mode.read().unwrap(), IndexMode::View);
+
+        // 인덱스에 없는 chunk_id 제거 시 RAM Load 전환 없이 View 모드 유지
+        vi.remove(999_999).unwrap();
+        assert_eq!(
+            *vi.mode.read().unwrap(),
+            IndexMode::View,
+            "없는 chunk_id 삭제가 View→Loaded RAM 전환을 유발해서는 안 된다"
+        );
+        assert_eq!(vi.chunk_count(), 2);
+    }
+
+    #[test]
+    fn switch_to_view_without_save_keeps_saved_vectors_searchable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vectors.usearch");
+        let vi = VectorIndex::new(&path).unwrap();
+        vi.add(1, &unit_vec(3)).unwrap();
+        vi.add(2, &unit_vec(7)).unwrap();
+        vi.save().unwrap();
+
+        vi.switch_to_view_without_save().unwrap();
+        assert_eq!(*vi.mode.read().unwrap(), IndexMode::View);
+        let hits = vi.search(&unit_vec(3), 2).unwrap();
+        assert_eq!(hits[0].chunk_id, 1);
     }
 }

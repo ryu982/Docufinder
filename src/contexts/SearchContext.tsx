@@ -248,6 +248,13 @@ export function SearchProvider({ children }: { children: ReactNode }) {
     }
   }, [searchMode, setFilters]);
 
+  // ── Anything(question) 탭 이탈 시 진행 중 AI 스트리밍 즉시 취소 ──
+  useEffect(() => {
+    if (paradigm !== "question" && isAiStreaming) {
+      resetAi();
+    }
+  }, [paradigm, isAiStreaming, resetAi]);
+
   const value: SearchContextValue = useMemo(() => ({
     query, setQuery, searchedQuery, results, filenameResults, filteredResults, groupedResults,
     searchTime, isLoading, searchError, clearSearchError,

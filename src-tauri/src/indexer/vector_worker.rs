@@ -25,8 +25,9 @@ const EMBEDDING_BATCH_SIZE: usize = 32;
 const SAVE_INTERVAL: usize = 1000;
 
 /// 벡터 인덱스 저장 주기 (시간) — 작은 파일들이 천천히 처리되어
-/// SAVE_INTERVAL 청크에 도달하지 못해도 주기적으로 영속화
-const SAVE_INTERVAL_SECS: u64 = 30;
+/// SAVE_INTERVAL 청크에 도달하지 못해도 주기적으로 영속화.
+/// 대규모 인덱싱 시 30초마다 수백 MB 전체 인덱스를 재쓰기하던 디스크 I/O 폭주를 완화 (180초).
+const SAVE_INTERVAL_SECS: u64 = 180;
 
 /// 프리페치 버퍼 크기 (배치 2개 분량 — 파이프라인 유지 + 메모리 절약)
 const PREFETCH_BUFFER_SIZE: usize = 2;
@@ -416,20 +417,21 @@ fn run_vector_indexing(
     let _ = prefetch_handle.join();
 
     // 최종 flush: 완료/취소 어느 경로로 루프를 빠져나와도 반드시 1회 저장 후
-    // 버퍼에 남은 완료 파일을 일괄 마킹한다 (이 함수의 에러 반환 경로는 모두
-    // 루프 진입 전이므로 루프 종료 시 이 지점은 항상 실행됨).
-    // 이 저장이 누락되면 이번 세션 임베딩이 재시작 때 유실되어 재계산 비용이 발생한다.
-    flush_save_and_mark(&conn, vector_index, &mut pending_mark_file_ids);
+    // 버퍼에 남은 완료 파일을 일괄 마킹한다.
+    let saved_ok = flush_save_and_mark(&conn, vector_index, &mut pending_mark_file_ids);
 
-    // 최종 저장 + mmap view 모드 전환 (RAM 회수)
+    // mmap view 모드 전환 (RAM 회수) — 방금 save() 를 성공했으므로 중복 디스크 쓰기 생략
     let final_chunk_count = vector_index.chunk_count();
-    match vector_index.switch_to_view() {
+    let switch_res = if saved_ok {
+        vector_index.switch_to_view_without_save()
+    } else {
+        vector_index.switch_to_view()
+    };
+    match switch_res {
         Ok(()) => {
             tracing::info!("[VectorWorker] Saved and switched to view mode (mmap) — RAM freed");
         }
         Err(e) => {
-            // switch_to_view 내부에서 save()를 먼저 호출하므로,
-            // 실패해도 데이터는 이미 저장된 상태
             tracing::warn!("[VectorWorker] switch_to_view failed (data saved): {}", e);
         }
     }
@@ -463,24 +465,33 @@ fn run_vector_indexing(
 
 /// 인덱스 저장 + 완료 파일 일괄 마킹 (Crash consistency: save THEN mark)
 ///
-/// save() 성공 시에만 버퍼의 file_id 들을 vector_indexed 로 마킹한다.
-/// save() 실패 시 버퍼를 유지한다 — 해당 파일들은 pending으로 남아
-/// 다음 flush 또는 재시작 시 재처리되며, 이미 인덱스에 들어간 청크는
-/// contains_chunk 스킵으로 재임베딩을 피한다.
+/// save() 성공 시에만 버퍼의 file_id 들을 단일 트랜잭션으로 vector_indexed 마킹한다.
+/// 반환값: `save()` 성공 여부 (직후 `switch_to_view_without_save` 판단용).
 fn flush_save_and_mark(
     conn: &rusqlite::Connection,
     vector_index: &VectorIndex,
     pending_mark_file_ids: &mut Vec<i64>,
-) {
+) -> bool {
     if let Err(e) = vector_index.save() {
         tracing::warn!("[VectorWorker] Failed to save index: {}", e);
-        return;
+        return false;
     }
-    for file_id in pending_mark_file_ids.drain(..) {
-        if let Err(e) = db::retry_on_busy(|| db::mark_file_vector_indexed(conn, file_id)) {
-            tracing::warn!("[VectorWorker] Failed to mark file {}: {}", file_id, e);
+    if !pending_mark_file_ids.is_empty() {
+        let ids: Vec<i64> = std::mem::take(pending_mark_file_ids);
+        if let Err(e) = db::retry_on_busy(|| db::mark_files_vector_indexed_batch(conn, &ids)) {
+            tracing::warn!(
+                "[VectorWorker] Batch mark failed for {} files, falling back: {}",
+                ids.len(),
+                e
+            );
+            for file_id in ids {
+                if let Err(e2) = db::retry_on_busy(|| db::mark_file_vector_indexed(conn, file_id)) {
+                    tracing::warn!("[VectorWorker] Failed to mark file {}: {}", file_id, e2);
+                }
+            }
         }
     }
+    true
 }
 
 /// 임베딩 루프의 가변 상태 묶음 — 메인 루프와 `process_embed_batch` 가 공유 (T2-4)

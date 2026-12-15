@@ -198,6 +198,9 @@ pub async fn add_folder(
             let _ = crate::db::update_last_synced_at(&conn, &path);
         }
     }
+    if !was_cancelled {
+        mark_sync_done_now(&state);
+    }
 
     // 드라이브 루트(C:\, D:\ 등) 감지 → 벡터 자동 시작 스킵 + 경고 emit
     // 드라이브 전체 인덱싱은 Everything 스타일 검색의 정상 기능이지만,
@@ -307,8 +310,10 @@ pub async fn remove_folder(
         // 은 spawn_blocking 으로, 감시 재개는 dworker-1 콜백이 워커 종료 시 처리 (dworker-3).
         let _ = tokio::task::spawn_blocking(move || index_service.stop_vector_worker()).await;
         let cleanup = service.cleanup_folder_data(&path_clone).await;
-        // FilenameCache 갱신은 cleanup 성공 여부와 무관하게 시도 (DB 상태 기준)
-        if let Ok(conn) = crate::db::get_connection(&db_path) {
+        // FilenameCache 갱신: cleanup 성공 & 미절단 캐시면 O(n) prefix 제거로 풀 DB 스캔 생략
+        if cleanup.is_ok() && !filename_cache.is_truncated() {
+            filename_cache.remove_by_path_prefix(&path_clone);
+        } else if let Ok(conn) = crate::db::get_connection(&db_path) {
             let _ = filename_cache.load_from_db(&conn);
         }
         match cleanup {
@@ -414,6 +419,9 @@ pub async fn reindex_folder(
         if !was_cancelled {
             let _ = crate::db::update_last_synced_at(&conn, &path_str);
         }
+    }
+    if !was_cancelled {
+        mark_sync_done_now(&state);
     }
 
     let auto_vector_started = maybe_start_auto_vector(
@@ -535,6 +543,9 @@ pub async fn resume_indexing(
         if !was_cancelled {
             let _ = crate::db::update_last_synced_at(&conn, &path_str);
         }
+    }
+    if !was_cancelled {
+        mark_sync_done_now(&state);
     }
 
     let auto_vector_started = maybe_start_auto_vector(

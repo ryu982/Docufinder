@@ -135,21 +135,35 @@ export const SearchBar = memo(forwardRef<HTMLInputElement, SearchBarProps>(
     }, [onQueryChange]);
 
     const handleTextareaKeyDown = useCallback((e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-      if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+      if (
+        e.key === "Enter" &&
+        !e.shiftKey &&
+        !e.repeat &&
+        !e.nativeEvent.isComposing &&
+        e.keyCode !== 229 &&
+        !isLoading
+      ) {
         e.preventDefault();
         onSubmitNatural?.();
       }
-    }, [onSubmitNatural]);
+    }, [onSubmitNatural, isLoading]);
 
     // ── 일반 모드: 스마트 모드 Enter 제출 ───────────────────
     const handleKeyDown = useCallback(
       (e: React.KeyboardEvent<HTMLInputElement>) => {
-        if (needsEnterToSubmit && e.key === "Enter" && !e.nativeEvent.isComposing) {
+        if (
+          needsEnterToSubmit &&
+          e.key === "Enter" &&
+          !e.repeat &&
+          !e.nativeEvent.isComposing &&
+          e.keyCode !== 229 &&
+          !isLoading
+        ) {
           e.preventDefault();
           onSubmitNatural?.();
         }
       },
-      [needsEnterToSubmit, onSubmitNatural]
+      [needsEnterToSubmit, onSubmitNatural, isLoading]
     );
 
     return (

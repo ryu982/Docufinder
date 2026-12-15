@@ -114,7 +114,44 @@ pub async fn reindex_file(
     .await
     .map_err(|e| ApiError::IndexingFailed(format!("재인덱싱 작업 실패: {e}")))??;
 
-    refresh_filename_cache(&state);
+    let db_path_for_cache = { state.read().ok().map(|c| c.db_path.clone()) };
+    let filename_cache = { state.read().ok().map(|c| c.get_filename_cache()) };
+    if let (Some(db_path_c), Some(cache)) = (db_path_for_cache, filename_cache) {
+        let target_path = result.file_path.clone();
+        let entry = tauri::async_runtime::spawn_blocking(move || {
+            let conn = crate::db::get_connection(&db_path_c).ok()?;
+            conn.query_row(
+                "SELECT id, path, name, file_type, COALESCE(size, 0), COALESCE(modified_at, 0)
+                 FROM files WHERE path = ?",
+                [&target_path],
+                |row| {
+                    let p: String = row.get(1)?;
+                    let name: String = row.get(2)?;
+                    let file_type: String = row.get(3)?;
+                    let path_lower = crate::utils::folder_scope::normalize_for_scope(&p);
+                    Ok(crate::search::filename_cache::FilenameEntry {
+                        file_id: row.get(0)?,
+                        path_lower: path_lower.into_boxed_str(),
+                        path: p.into_boxed_str(),
+                        name_lower: crate::search::filename_cache::normalize_filename_search_key(
+                            &name,
+                        )
+                        .into_boxed_str(),
+                        file_type: file_type.into_boxed_str(),
+                        size: row.get(4)?,
+                        modified_at: row.get(5)?,
+                    })
+                },
+            )
+            .ok()
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some(entry) = entry {
+            cache.upsert(entry);
+        }
+    }
 
     Ok(ReindexFileResult {
         success: true,

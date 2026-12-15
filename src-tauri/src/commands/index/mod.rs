@@ -301,6 +301,13 @@ pub(super) fn refresh_filename_cache(state: &State<'_, RwLock<AppContainer>>) {
     }
 }
 
+/// 동기화/인덱싱 완료 시각을 AppContainer 에 기록 — 직후 periodic_sync/포커스 중복 스캔 차단.
+pub(super) fn mark_sync_done_now(state: &State<'_, RwLock<AppContainer>>) {
+    if let Ok(container) = state.read() {
+        container.mark_sync_done(chrono::Utc::now().timestamp());
+    }
+}
+
 pub(super) fn build_result_message(
     result: &crate::indexer::pipeline::FolderIndexResult,
     was_cancelled: bool,
@@ -399,7 +406,7 @@ pub async fn start_vector_indexing(
         let container = state.read()?;
         let settings = container.get_settings();
         (
-            container.index_service(),
+            container.index_service_with_embedder(),
             settings.semantic_search_enabled,
             settings.indexing_intensity.clone(),
             container.db_path.clone(),

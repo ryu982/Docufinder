@@ -381,19 +381,67 @@ pub fn get_lineage_info_by_file_paths(
 
 /// 파일 ID로 chunk ID들 조회 (벡터 인덱스 삭제용 — 재인덱싱 경로)
 pub fn get_chunk_ids_for_file(conn: &Connection, file_id: i64) -> Result<Vec<i64>> {
-    let mut stmt = conn.prepare("SELECT id FROM chunks WHERE file_id = ?")?;
+    let mut stmt = conn.prepare_cached("SELECT id FROM chunks WHERE file_id = ?")?;
     let rows = stmt.query_map(params![file_id], |row| row.get(0))?;
     rows.collect()
 }
 
 /// 파일 경로로 chunk ID들 조회 (벡터 인덱스 삭제용)
 pub fn get_chunk_ids_for_path(conn: &Connection, path: &str) -> Result<Vec<i64>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT c.id FROM chunks c
          JOIN files f ON c.file_id = f.id
          WHERE f.path = ?",
     )?;
     let rows = stmt.query_map(params![path], |row| row.get(0))?;
+    rows.collect()
+}
+
+/// 파일 경로의 앞쪽 N개 청크만 `chunk_index` 순으로 직접 조회 (AI 요약 / 파일 QA 순차 백필용).
+///
+/// 대형 PDF(수천 청크)에서 전체 청크 ID + 본문을 모두 로드한 뒤 99% 를 버리던 DB I/O 를 제거하고,
+/// v11+ 레코드는 `chunks_fts` 가상테이블 조인 없이 `c.content` 를 직접 읽는다.
+#[cfg(feature = "online")]
+pub fn get_first_chunks_for_path(
+    conn: &Connection,
+    file_path: &str,
+    limit: usize,
+) -> Result<Vec<ChunkInfo>> {
+    // 1) 내부 서브쿼리에서 id만 chunk_index 순으로 LIMIT N 선별해 대용량 content 본문이
+    //    정렬 temp B-tree 에 복사되는 비용을 제거한다.
+    // 2) COALESCE(c.content, (SELECT ... FROM chunks_fts)) 는 SQLite IfNotNull 바이트코드로
+    //    단락 평가되어 v11+ 레코드에서 chunks_fts 가상테이블을 전혀 건드리지 않는다.
+    let mut stmt = conn.prepare_cached(
+        "SELECT c.id, c.file_id, c.chunk_index, c.start_offset, c.end_offset, c.page_number,
+                c.page_end, c.location_hint, f.path, f.name,
+                COALESCE(c.content, (SELECT fts.content FROM chunks_fts fts WHERE fts.rowid = c.id)) AS content,
+                f.modified_at
+         FROM (
+             SELECT id FROM chunks
+             WHERE file_id = (SELECT id FROM files WHERE path = ?1)
+             ORDER BY chunk_index ASC
+             LIMIT ?2
+         ) top
+         JOIN chunks c ON c.id = top.id
+         JOIN files f ON f.id = c.file_id
+         ORDER BY c.chunk_index ASC",
+    )?;
+    let rows = stmt.query_map(params![file_path, limit as i64], |row| {
+        Ok(ChunkInfo {
+            chunk_id: row.get(0)?,
+            file_id: row.get(1)?,
+            chunk_index: row.get(2)?,
+            start_offset: row.get(3)?,
+            end_offset: row.get(4)?,
+            page_number: row.get(5)?,
+            page_end: row.get(6)?,
+            location_hint: row.get(7)?,
+            file_path: row.get(8)?,
+            file_name: row.get(9)?,
+            content: row.get(10)?,
+            modified_at: row.get(11)?,
+        })
+    })?;
     rows.collect()
 }
 

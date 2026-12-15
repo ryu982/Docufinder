@@ -67,7 +67,7 @@ pub fn is_excluded_dir(path: &Path, excluded_dirs: &[String]) -> bool {
         return true;
     }
 
-    let normalized_path = normalize_for_compare(&path.to_string_lossy());
+    let mut normalized_path: Option<String> = None;
 
     excluded_dirs.iter().any(|entry| {
         let entry = entry.trim();
@@ -76,7 +76,9 @@ pub fn is_excluded_dir(path: &Path, excluded_dirs: &[String]) -> bool {
         }
 
         if entry.contains('\\') || entry.contains('/') {
-            normalize_for_compare(entry) == normalized_path
+            let np = normalized_path
+                .get_or_insert_with(|| normalize_for_compare(&path.to_string_lossy()));
+            normalize_for_compare(entry) == *np
         } else {
             name.eq_ignore_ascii_case(entry)
         }

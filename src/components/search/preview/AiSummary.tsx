@@ -21,6 +21,46 @@ export const SUMMARY_TYPE_LABELS: Record<SummaryType, string> = {
   keywords: "핵심 키워드",
 };
 
+const SUMMARY_CACHE_MAX = 64;
+const SUMMARY_CACHE_TTL_MS = 15 * 60 * 1000;
+const SUMMARY_ERROR_COOLDOWN_MS = 2000;
+
+interface CachedSummaryEntry {
+  analysis: AiAnalysis;
+  cachedAt: number;
+}
+
+const summaryCache = new Map<string, CachedSummaryEntry>();
+
+function getCachedSummary(filePath: string, type: SummaryType): AiAnalysis | null {
+  const key = `${filePath}::${type}`;
+  const hit = summaryCache.get(key);
+  if (!hit) return null;
+  if (Date.now() - hit.cachedAt >= SUMMARY_CACHE_TTL_MS) {
+    summaryCache.delete(key);
+    return null;
+  }
+  // LRU 갱신
+  summaryCache.delete(key);
+  summaryCache.set(key, hit);
+  return hit.analysis;
+}
+
+function setCachedSummary(filePath: string, type: SummaryType, analysis: AiAnalysis): void {
+  const key = `${filePath}::${type}`;
+  if (summaryCache.has(key)) summaryCache.delete(key);
+  if (summaryCache.size >= SUMMARY_CACHE_MAX) {
+    const oldestKey = summaryCache.keys().next().value;
+    if (oldestKey !== undefined) summaryCache.delete(oldestKey);
+  }
+  summaryCache.set(key, { analysis, cachedAt: Date.now() });
+}
+
+/** 증분 인덱싱/설정 변경 시 프론트 요약 캐시 무효화 */
+export function clearSummaryCache(): void {
+  summaryCache.clear();
+}
+
 /** 문서 AI 요약 상태. 파일이 바뀌면 진행 중 응답을 무효화하고 초기화한다. */
 export function useAiSummary(filePath: string | null) {
   const [aiSummary, setAiSummary] = useState<AiAnalysis | null>(null);
@@ -30,11 +70,15 @@ export function useAiSummary(filePath: string | null) {
   const [summaryType, setSummaryType] = useState<SummaryType>("brief");
   const [showSummaryMenu, setShowSummaryMenu] = useState(false);
   const summaryRequestId = useRef(0);
+  const inFlightRef = useRef(false);
+  const lastErrorAtRef = useRef(0);
 
   // 파일이 바뀌면 진행 중 요청을 무효화한다. 무효화된 요청의 finally 는 스피너를 끄지 않으므로
   // 여기서 같이 끈다 (종전엔 요약 중 파일을 바꾸면 스피너가 계속 돌았다).
   useEffect(() => {
     summaryRequestId.current++;
+    inFlightRef.current = false;
+    lastErrorAtRef.current = 0;
     setAiSummary(null);
     setSummaryError(null);
     setSummaryLoading(false);
@@ -42,8 +86,26 @@ export function useAiSummary(filePath: string | null) {
   }, [filePath]);
 
   const generate = useCallback((type: SummaryType) => {
-    if (!filePath || summaryLoading) return;
+    if (!filePath || summaryLoading || inFlightRef.current) return;
+
+    // 1. 프론트 메모리 캐시 즉시 적중 (IPC·LLM 호출 0회)
+    const cached = getCachedSummary(filePath, type);
+    if (cached) {
+      setSummaryType(type);
+      setSummaryError(null);
+      setAiSummary(cached);
+      setSummaryExpanded(true);
+      return;
+    }
+
+    // 2. 에러 직후 빠른 연타 재시도 쿨다운 (2초)
+    const now = Date.now();
+    if (lastErrorAtRef.current > 0 && now - lastErrorAtRef.current < SUMMARY_ERROR_COOLDOWN_MS) {
+      return;
+    }
+
     const reqId = ++summaryRequestId.current;
+    inFlightRef.current = true;
     setSummaryLoading(true);
     setSummaryError(null);
     setAiSummary(null);
@@ -51,16 +113,23 @@ export function useAiSummary(filePath: string | null) {
 
     invoke<AiAnalysis>("summarize_ai", { filePath, summaryType: type })
       .then((res) => {
+        setCachedSummary(filePath, type, res);
         if (summaryRequestId.current === reqId) {
           setAiSummary(res);
           setSummaryExpanded(true);
         }
       })
       .catch((e) => {
-        if (summaryRequestId.current === reqId) setSummaryError(getErrorMessage(e));
+        if (summaryRequestId.current === reqId) {
+          lastErrorAtRef.current = Date.now();
+          setSummaryError(getErrorMessage(e));
+        }
       })
       .finally(() => {
-        if (summaryRequestId.current === reqId) setSummaryLoading(false);
+        if (summaryRequestId.current === reqId) {
+          inFlightRef.current = false;
+          setSummaryLoading(false);
+        }
       });
   }, [filePath, summaryLoading]);
 
@@ -74,15 +143,24 @@ export type AiSummaryState = ReturnType<typeof useAiSummary>;
 
 /** 요약 유형 선택 줄 */
 export function SummaryMenu({ summary }: { summary: AiSummaryState }) {
-  const { summaryType, aiSummary, setShowSummaryMenu, generate } = summary;
+  const { summaryType, aiSummary, summaryError, summaryLoading, setSummaryExpanded, setShowSummaryMenu, generate } = summary;
   return (
     <div className="flex items-center gap-1.5 px-3 py-2 border-b" style={{ borderColor: "var(--color-border)", backgroundColor: "var(--color-bg-secondary)" }}>
       <span className="text-2xs text-[var(--color-text-muted)] shrink-0">요약 유형</span>
       {(["brief", "structured", "keywords"] as SummaryType[]).map((type) => (
         <button
           key={type}
-          onClick={() => { setShowSummaryMenu(false); generate(type); }}
-          className="px-2 py-0.5 rounded-lg text-2xs transition-colors"
+          disabled={summaryLoading}
+          onClick={() => {
+            setShowSummaryMenu(false);
+            // 이미 표시 중인 동일 유형 요약 클릭 시 재요청 생략 (접혀있으면 펼치기만)
+            if (summaryType === type && aiSummary && !summaryError) {
+              setSummaryExpanded(true);
+              return;
+            }
+            generate(type);
+          }}
+          className="px-2 py-0.5 rounded-lg text-2xs transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
           style={{
             backgroundColor: summaryType === type && aiSummary ? "var(--color-accent-light)" : "var(--color-bg-tertiary)",
             color: summaryType === type && aiSummary ? "var(--color-accent)" : "var(--color-text-secondary)",

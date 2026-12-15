@@ -24,3 +24,13 @@ pub async fn ask_ai_file() -> ApiResult<()> {
 pub async fn summarize_ai() -> ApiResult<AiAnalysis> {
     Err(ApiError::AiError(UNAVAILABLE.to_string()))
 }
+
+#[tauri::command]
+pub async fn cancel_ai() -> ApiResult<()> {
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn cancel_ai_file() -> ApiResult<()> {
+    Ok(())
+}

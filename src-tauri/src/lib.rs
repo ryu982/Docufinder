@@ -773,6 +773,8 @@ pub fn run() {
             commands::ai::ask_ai,
             commands::ai::ask_ai_file,
             commands::ai::summarize_ai,
+            commands::ai::cancel_ai,
+            commands::ai::cancel_ai_file,
             commands::telemetry::report_error,
             commands::formula::get_formula_models_status,
             commands::formula::download_formula_models,

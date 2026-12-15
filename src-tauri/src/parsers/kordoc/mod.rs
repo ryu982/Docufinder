@@ -206,9 +206,9 @@ struct KordocWarning {
 
 // ─── kordoc CLI 경로 해석 ─────────────────────────────
 
-/// kordoc CLI 스크립트 경로 탐색 (dev → prod 순)
+/// kordoc CLI 스크립트 경로 탐색 (dev → prod 순, 프로세스 생애 1회 캐시)
 fn find_kordoc_cli() -> Option<PathBuf> {
-    // 1. 환경변수 (개발 빌드 전용)
+    // 개발 빌드에서 환경변수 오버라이드는 동적 테스트 호환을 위해 먼저 확인
     #[cfg(debug_assertions)]
     if let Ok(p) = std::env::var("KORDOC_CLI_PATH") {
         let path = PathBuf::from(&p);
@@ -219,54 +219,59 @@ fn find_kordoc_cli() -> Option<PathBuf> {
         }
     }
 
-    // 2. 개발 환경: 로컬 kordoc 프로젝트 (절대 경로만, debug 빌드 전용).
-    //    맥 경로가 없으면 cargo test 의 kordoc e2e(암호 문서 등)가 번들을 못 찾아 조용히 건너뛴다.
-    #[cfg(debug_assertions)]
-    {
-        let home = std::env::var("HOME").unwrap_or_default();
-        for dev in [
-            PathBuf::from(r"c:\github_project\kordoc\dist\cli.js"),
-            PathBuf::from(home).join("workspace/kordoc/dist/cli.js"),
-        ] {
-            if dev.is_absolute() && dev.exists() {
-                return Some(dev);
-            }
-        }
-    }
-
-    // 3. 프로덕션: 번들된 리소스 디렉토리
-    //    tauri.conf.json의 `"resources/kordoc/**/*"` glob이
-    //    Windows: `$INSTALLDIR/resources/kordoc/...`
-    //    macOS:   `Contents/Resources/resources/kordoc/...` (앱 번들)
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            // macOS 앱 번들: Contents/MacOS/<binary> → ../Resources/resources/kordoc
-            #[cfg(target_os = "macos")]
+    static CACHED_CLI: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    CACHED_CLI
+        .get_or_init(|| {
+            // 2. 개발 환경: 로컬 kordoc 프로젝트 (절대 경로만, debug 빌드 전용).
+            //    맥 경로가 없으면 cargo test 의 kordoc e2e(암호 문서 등)가 번들을 못 찾아 조용히 건너뛴다.
+            #[cfg(debug_assertions)]
             {
-                let mac_prod = dir
-                    .join("..")
-                    .join("Resources")
-                    .join("resources")
-                    .join("kordoc")
-                    .join("cli.js");
-                if mac_prod.exists() {
-                    return Some(mac_prod);
+                let home = std::env::var("HOME").unwrap_or_default();
+                for dev in [
+                    PathBuf::from(r"c:\github_project\kordoc\dist\cli.js"),
+                    PathBuf::from(home).join("workspace/kordoc/dist/cli.js"),
+                ] {
+                    if dev.is_absolute() && dev.exists() {
+                        return Some(dev);
+                    }
                 }
             }
-            // Windows / 평평한 배치 (Tauri array-glob)
-            let prod = dir.join("resources").join("kordoc").join("cli.js");
-            if prod.exists() {
-                return Some(prod);
-            }
-            // 폴백: 객체 형식이나 평평한 배치를 쓰던 구버전 호환
-            let flat = dir.join("kordoc").join("cli.js");
-            if flat.exists() {
-                return Some(flat);
-            }
-        }
-    }
 
-    None
+            // 3. 프로덕션: 번들된 리소스 디렉토리
+            //    tauri.conf.json의 `"resources/kordoc/**/*"` glob이
+            //    Windows: `$INSTALLDIR/resources/kordoc/...`
+            //    macOS:   `Contents/Resources/resources/kordoc/...` (앱 번들)
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(dir) = exe.parent() {
+                    // macOS 앱 번들: Contents/MacOS/<binary> → ../Resources/resources/kordoc
+                    #[cfg(target_os = "macos")]
+                    {
+                        let mac_prod = dir
+                            .join("..")
+                            .join("Resources")
+                            .join("resources")
+                            .join("kordoc")
+                            .join("cli.js");
+                        if mac_prod.exists() {
+                            return Some(mac_prod);
+                        }
+                    }
+                    // Windows / 평평한 배치 (Tauri array-glob)
+                    let prod = dir.join("resources").join("kordoc").join("cli.js");
+                    if prod.exists() {
+                        return Some(prod);
+                    }
+                    // 폴백: 객체 형식이나 평평한 배치를 쓰던 구버전 호환
+                    let flat = dir.join("kordoc").join("cli.js");
+                    if flat.exists() {
+                        return Some(flat);
+                    }
+                }
+            }
+
+            None
+        })
+        .clone()
 }
 
 // ─── 공개 API ─────────────────────────────────────────
