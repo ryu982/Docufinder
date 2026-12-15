@@ -78,6 +78,111 @@ mod perf {
         });
     }
 
+    #[test]
+    fn perf_tokenize_fts_extra_savings() {
+        let tok = LinderaKoTokenizer::new().expect("tokenizer init");
+        let ko_chunk = korean_text(3);
+        let en_chunk = "Quarterly financial performance report 2026 Q1 operating margin expansion \
+            driven by cloud infrastructure efficiency and disciplined capital allocation. "
+            .repeat(6);
+
+        let full_ko = tok.tokenize(&ko_chunk).join(" ");
+        let extra_ko = tok.tokenize_fts_extra(&ko_chunk).join(" ");
+        let extra_en = tok.tokenize_fts_extra(&en_chunk).join(" ");
+
+        let ko_reduction_pct = (1.0 - (extra_ko.len() as f64 / full_ko.len() as f64)) * 100.0;
+        eprintln!(
+            "[perf] FTS extra 한글 바이트 절감: full={}B → extra={}B ({:.1}% 감소), 비한글 extra={}B (100% 스킵)",
+            full_ko.len(),
+            extra_ko.len(),
+            ko_reduction_pct,
+            extra_en.len(),
+        );
+        assert!(
+            ko_reduction_pct >= 25.0,
+            "한글 FTS 절감률 미달: {ko_reduction_pct:.1}%"
+        );
+        assert!(extra_en.is_empty());
+
+        measure("tokenize_fts_extra 한글(~600자)", 30, 300, || {
+            black_box(tok.tokenize_fts_extra(black_box(&ko_chunk)));
+        });
+        measure("tokenize_fts_extra 비한글(~600자)", 30, 1000, || {
+            black_box(tok.tokenize_fts_extra(black_box(&en_chunk)));
+        });
+    }
+
+    #[test]
+    fn perf_normalize_stem_batch() {
+        let names = [
+            "2026년_예산안_최종_v2.hwpx",
+            "안전보건관리계획서(수정본).pdf",
+            "회의록_20260315_복사본.docx",
+            "quarterly_report.xlsx",
+            "contract_draft_final2.pdf",
+        ];
+        measure("normalize_stem 500건 배치", 10, 50, || {
+            for _ in 0..100 {
+                for n in &names {
+                    black_box(crate::utils::filename_normalize::normalize_stem(black_box(
+                        n,
+                    )));
+                }
+            }
+        });
+    }
+
+    #[cfg(feature = "online")]
+    #[test]
+    fn perf_budgeted_chunk_reads_vs_full() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("bench_chunks.db");
+        crate::db::init_database(&db_path).expect("db init");
+        let conn = crate::db::get_connection(&db_path).expect("conn");
+        let path = "/bench/huge_manual.pdf";
+        let fid = crate::db::upsert_file_fts_only_with_garbled(
+            &conn,
+            path,
+            "huge_manual.pdf",
+            "pdf",
+            5_000_000,
+            1_700_000_000,
+            false,
+        )
+        .expect("file");
+
+        conn.execute_batch("BEGIN").expect("begin");
+        for i in 0..500usize {
+            let body =
+                format!("제{}장 운영 규정 및 예산 집행 기준 상세 안내문입니다. ", i).repeat(12);
+            crate::db::insert_chunk(
+                &conn,
+                fid,
+                i,
+                &body,
+                i * 500,
+                (i + 1) * 500,
+                Some(i + 1),
+                None,
+                None,
+                None,
+            )
+            .expect("chunk");
+        }
+        conn.execute_batch("COMMIT").expect("commit");
+
+        measure("DB 전체청크 로드 (500청크)", 5, 50, || {
+            let ids = crate::db::get_chunk_ids_for_path(&conn, path).unwrap();
+            black_box(crate::db::get_chunks_by_ids(&conn, &ids).unwrap());
+        });
+        measure("DB LIMIT 선두로드 (20청크)", 5, 50, || {
+            black_box(crate::db::get_first_chunks_for_path(&conn, path, 20).unwrap());
+        });
+        measure("DB vector_indexing_stats(2쿼리)", 5, 100, || {
+            black_box(crate::db::get_vector_indexing_stats(&conn).unwrap());
+        });
+    }
+
     /// 실 DB 하이브리드 검색 벤치 — `DOCUFINDER_BENCH_DB=<실DB경로>` 로 opt-in.
     ///
     /// T2-2(FTS∥임베딩 rayon 병렬)의 이득 = min(t_fts, t_embed+t_vec) 이므로,

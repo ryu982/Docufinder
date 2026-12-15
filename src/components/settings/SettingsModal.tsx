@@ -6,6 +6,7 @@ import { Button } from "../ui/Button";
 import type { Settings } from "../../types/settings";
 import { getErrorMessage } from "../../types/error";
 import { IS_LITE } from "../../utils/buildFlavor";
+import { clearSummaryCache } from "../search/preview/AiSummary";
 import { GeneralTab, SearchTab, AiTab, SystemTab, DiagnosticsTab } from "./tabs";
 
 interface SettingsModalProps {
@@ -90,6 +91,7 @@ export function SettingsModal({ isOpen, onClose, onThemeChange, onSettingsSaved,
           invokeWithTimeout("update_settings", { settings: next }, IPC_TIMEOUT.SETTINGS)
             .then(() => {
               savedShortcutRef.current = next.global_shortcut ?? null;
+              clearSummaryCache();
               onSettingsSaved?.(next);
               setError(null);
               // 토스트 대신 모달 내 조용한 '저장됨' 인디케이터

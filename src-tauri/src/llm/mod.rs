@@ -8,9 +8,16 @@ pub mod openai;
 use std::sync::atomic::AtomicBool;
 
 /// LLM 생성 설정
+#[derive(Debug, Clone)]
 pub struct GenerateConfig {
     pub temperature: f32,
     pub max_tokens: u32,
+    /// 분리된 시스템 지시문 — Gemini `systemInstruction` / OpenAI `role: "system"` 으로 전송해
+    /// 프롬프트 인젝션 격리 및 프로바이더 KV/Prefix 캐싱 적중률을 높인다.
+    pub system_prompt: Option<String>,
+    /// Gemini 2.5 Flash 계열의 thinking token 예산 (`Some(0)` 으로 사고 토큰 비활성화해 TTFT 최소화).
+    /// 미지원 모델에서는 클라이언트 측에서 안전하게 무시된다.
+    pub thinking_budget: Option<u32>,
 }
 
 /// LLM 응답

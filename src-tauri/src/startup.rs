@@ -227,28 +227,32 @@ fn validate_vector_index(
         map_file.display(),
     );
 
-    if semantic_available {
-        if let Ok(conn) = db::get_connection(db_path) {
-            if let Ok(stats) = db::get_vector_indexing_stats(&conn) {
-                tracing::info!(
-                    "[VectorValidate] DB: total={}, vector_indexed={}, pending_chunks={}",
-                    stats.total_files,
-                    stats.vector_indexed_files,
-                    stats.pending_chunks
+    if !semantic_available {
+        return;
+    }
+    if vector_file_exists && map_file_exists {
+        tracing::info!("[VectorValidate] Both files present — skipping DB scan");
+        return;
+    }
+
+    if let Ok(conn) = db::get_connection(db_path) {
+        if let Ok(stats) = db::get_vector_indexing_stats(&conn) {
+            tracing::info!(
+                "[VectorValidate] DB: total={}, vector_indexed={}, pending_chunks={}",
+                stats.total_files,
+                stats.vector_indexed_files,
+                stats.pending_chunks
+            );
+            if stats.vector_indexed_files > 0 {
+                tracing::warn!(
+                    "[VectorValidate] Index file missing → resetting {} files in DB",
+                    stats.vector_indexed_files
                 );
-                if stats.vector_indexed_files > 0 && (!vector_file_exists || !map_file_exists) {
-                    tracing::warn!(
-                        "[VectorValidate] Index file missing → resetting {} files in DB",
-                        stats.vector_indexed_files
+                if let Ok(reset_count) = db::reset_all_vector_indexed(&conn) {
+                    tracing::info!(
+                        "[VectorValidate] Reset vector_indexed_at for {} files",
+                        reset_count
                     );
-                    if let Ok(reset_count) = db::reset_all_vector_indexed(&conn) {
-                        tracing::info!(
-                            "[VectorValidate] Reset vector_indexed_at for {} files",
-                            reset_count
-                        );
-                    }
-                } else if vector_file_exists && map_file_exists {
-                    tracing::info!("[VectorValidate] Both files present — no reset needed");
                 }
             }
         }

@@ -684,6 +684,7 @@ fn browse_by_meta(
 /// 전역 top-N 에서 파일 필터를 걸던 기존 방식은 큰 문서에서 질문 관련 청크가
 /// 전역 top-N 밖으로 밀려날 수 있다. 이 함수는 처음부터 `f.path = ?` 로 좁혀
 /// 해당 파일 내부에서 BM25 상위 limit 만 반환한다.
+#[cfg(any(feature = "online", test))]
 pub fn search_in_file(
     conn: &Connection,
     query: &str,

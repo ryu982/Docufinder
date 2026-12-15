@@ -17,7 +17,8 @@ pub fn upsert_file(
     let now = current_timestamp();
 
     // RETURNING으로 INSERT/UPDATE 모두에서 id를 1회 쿼리로 획득
-    let file_id: i64 = conn.query_row(
+    // 핫패스: prepare_cached로 SQL 재컴파일 방지
+    let mut stmt = conn.prepare_cached(
         "INSERT INTO files (path, name, file_type, size, modified_at, indexed_at)
          VALUES (?, ?, ?, ?, ?, ?)
          ON CONFLICT(path) DO UPDATE SET
@@ -27,6 +28,8 @@ pub fn upsert_file(
            modified_at = excluded.modified_at,
            indexed_at = excluded.indexed_at
          RETURNING id",
+    )?;
+    let file_id: i64 = stmt.query_row(
         params![path, name, file_type, size, modified_at, now],
         |row| row.get(0),
     )?;
@@ -34,14 +37,26 @@ pub fn upsert_file(
     Ok(file_id)
 }
 
-/// 파일의 garbled(복사 시 깨짐) 플래그 설정.
-/// 인덱싱 시점에 looks_like_garbage_text 판정 결과를 files.garbled 에 기록한다.
-pub fn set_file_garbled(conn: &Connection, file_id: i64, garbled: bool) -> Result<()> {
-    conn.execute(
-        "UPDATE files SET garbled = ?1 WHERE id = ?2",
-        params![garbled, file_id],
-    )?;
-    Ok(())
+/// 파일 삭제 (청크 + FTS 인덱스 포함) - 트랜잭션 없음 (배치 호출자용)
+pub fn delete_file_no_tx(conn: &Connection, path: &str) -> Result<usize> {
+    conn.prepare_cached(
+        "DELETE FROM chunks_fts WHERE rowid IN (
+            SELECT c.id FROM chunks c
+            JOIN files f ON c.file_id = f.id
+            WHERE f.path = ?
+        )",
+    )?
+    .execute(params![path])?;
+
+    conn.prepare_cached(
+        "DELETE FROM chunks WHERE file_id IN (
+            SELECT id FROM files WHERE path = ?
+        )",
+    )?
+    .execute(params![path])?;
+
+    conn.prepare_cached("DELETE FROM files WHERE path = ?")?
+        .execute(params![path])
 }
 
 /// 파일 삭제 (청크 + FTS 인덱스 포함) - 트랜잭션 보장
@@ -49,28 +64,7 @@ pub fn delete_file(conn: &Connection, path: &str) -> Result<usize> {
     // 트랜잭션 시작 (원자성 보장)
     conn.execute("BEGIN IMMEDIATE", [])?;
 
-    let result = (|| -> Result<usize> {
-        // 1. chunks_fts에서 삭제
-        conn.execute(
-            "DELETE FROM chunks_fts WHERE rowid IN (
-                SELECT c.id FROM chunks c
-                JOIN files f ON c.file_id = f.id
-                WHERE f.path = ?
-            )",
-            params![path],
-        )?;
-
-        // 2. chunks 명시적 삭제 (foreign_keys 미활성화 환경 대비)
-        conn.execute(
-            "DELETE FROM chunks WHERE file_id IN (
-                SELECT id FROM files WHERE path = ?
-            )",
-            params![path],
-        )?;
-
-        // 3. files 삭제
-        conn.execute("DELETE FROM files WHERE path = ?", params![path])
-    })();
+    let result = delete_file_no_tx(conn, path);
 
     match result {
         Ok(count) => {
@@ -223,22 +217,26 @@ pub fn clear_all_data(conn: &Connection, db_path: &std::path::Path) -> Result<()
 
 // ==================== 2단계 인덱싱 ====================
 
-/// 파일 저장 (FTS만, 벡터 인덱싱 대기 상태)
-pub fn upsert_file_fts_only(
+/// 파일 저장 (FTS만 + garbled 플래그 단일 쓰기 통합)
+///
+/// 종전에는 `upsert_file_fts_only` 후 별도로 `set_file_garbled` UPDATE 를 실행해
+/// 인덱스가 8개 달린 `files` 테이블을 문서마다 한 번 더 갱신했다. 단일 UPSERT 로 통합한다.
+pub fn upsert_file_fts_only_with_garbled(
     conn: &Connection,
     path: &str,
     name: &str,
     file_type: &str,
     size: i64,
     modified_at: i64,
+    garbled: bool,
 ) -> Result<i64> {
     let now = current_timestamp();
 
     // RETURNING으로 INSERT/UPDATE 모두에서 id를 1회 쿼리로 획득
     // 핫패스: prepare_cached로 SQL 재컴파일 방지 (배치 인덱싱 시 파일마다 호출)
     let mut stmt = conn.prepare_cached(
-        "INSERT INTO files (path, name, file_type, size, modified_at, indexed_at, fts_indexed_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)
+        "INSERT INTO files (path, name, file_type, size, modified_at, indexed_at, fts_indexed_at, garbled)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(path) DO UPDATE SET
            name = excluded.name,
            file_type = excluded.file_type,
@@ -246,11 +244,12 @@ pub fn upsert_file_fts_only(
            modified_at = excluded.modified_at,
            indexed_at = excluded.indexed_at,
            fts_indexed_at = excluded.fts_indexed_at,
-           vector_indexed_at = NULL
+           vector_indexed_at = NULL,
+           garbled = excluded.garbled
          RETURNING id",
     )?;
     let file_id: i64 = stmt.query_row(
-        params![path, name, file_type, size, modified_at, now, now],
+        params![path, name, file_type, size, modified_at, now, now, garbled],
         |row| row.get(0),
     )?;
 
@@ -304,13 +303,14 @@ pub fn get_pending_vector_chunks_for_file(
     file_id: i64,
 ) -> Result<Vec<PendingChunk>> {
     // 벡터 임베딩은 **원문 content** 를 사용해야 한다.
-    // fts.content 에는 형태소 토큰이 덧붙어 있어 임베딩 공간이 오염된다.
-    // c.content 가 비어있는 legacy 레코드(v11 이전)만 fts.content 로 fallback.
-    let mut stmt = conn.prepare(
-        "SELECT c.id, COALESCE(c.content, fts.content) AS content, f.path
+    // COALESCE(c.content, (SELECT ... FROM chunks_fts)) 는 v11+ 행에서 단락 평가되어
+    // chunks_fts 가상테이블 룩업을 완전히 건너뛴다.
+    let mut stmt = conn.prepare_cached(
+        "SELECT c.id,
+                COALESCE(c.content, (SELECT fts.content FROM chunks_fts fts WHERE fts.rowid = c.id)) AS content,
+                f.path
          FROM chunks c
          JOIN files f ON f.id = c.file_id
-         JOIN chunks_fts fts ON fts.rowid = c.id
          WHERE f.id = ? AND f.fts_indexed_at IS NOT NULL AND f.vector_indexed_at IS NULL
          ORDER BY c.chunk_index",
     )?;
@@ -330,12 +330,37 @@ pub fn get_pending_vector_chunks_for_file(
 pub fn mark_file_vector_indexed(conn: &Connection, file_id: i64) -> Result<()> {
     let now = current_timestamp();
 
-    conn.execute(
-        "UPDATE files SET vector_indexed_at = ? WHERE id = ?",
-        params![now, file_id],
-    )?;
+    conn.prepare_cached("UPDATE files SET vector_indexed_at = ? WHERE id = ?")?
+        .execute(params![now, file_id])?;
 
     Ok(())
+}
+
+/// 여러 파일의 벡터 인덱싱 완료를 단일 트랜잭션으로 일괄 마킹 (N회 fsync → 1회)
+pub fn mark_files_vector_indexed_batch(conn: &Connection, file_ids: &[i64]) -> Result<()> {
+    if file_ids.is_empty() {
+        return Ok(());
+    }
+    let now = current_timestamp();
+    conn.execute_batch("BEGIN IMMEDIATE")?;
+    let res: Result<()> = (|| {
+        let mut stmt =
+            conn.prepare_cached("UPDATE files SET vector_indexed_at = ? WHERE id = ?")?;
+        for &file_id in file_ids {
+            stmt.execute(params![now, file_id])?;
+        }
+        Ok(())
+    })();
+    match res {
+        Ok(()) => {
+            conn.execute_batch("COMMIT")?;
+            Ok(())
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(e)
+        }
+    }
 }
 
 /// 벡터 인덱싱 통계
@@ -349,37 +374,32 @@ pub struct VectorIndexingStats {
     pub completed_chunks: usize,
 }
 
-/// 벡터 인덱싱 통계 조회
+/// 벡터 인덱싱 통계 조회 (5개 개별 풀스캔 → 2개 단일 패스 집계로 경량화)
 pub fn get_vector_indexing_stats(conn: &Connection) -> Result<VectorIndexingStats> {
-    let total_files: i64 = conn.query_row("SELECT COUNT(*) FROM files", [], |row| row.get(0))?;
+    let (total_files, fts_only_files, vector_indexed_files): (i64, i64, i64) = conn
+        .prepare_cached(
+            "SELECT COUNT(*),
+                    COALESCE(SUM(CASE WHEN fts_indexed_at IS NOT NULL AND vector_indexed_at IS NULL THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN vector_indexed_at IS NOT NULL THEN 1 ELSE 0 END), 0)
+             FROM files",
+        )?
+        .query_row([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
 
-    let fts_only_files: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM files WHERE fts_indexed_at IS NOT NULL AND vector_indexed_at IS NULL",
-        [],
-        |row| row.get(0),
-    )?;
-
-    let vector_indexed_files: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM files WHERE vector_indexed_at IS NOT NULL",
-        [],
-        |row| row.get(0),
-    )?;
-
-    let pending_chunks: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM chunks c
-         JOIN files f ON f.id = c.file_id
-         WHERE f.fts_indexed_at IS NOT NULL AND f.vector_indexed_at IS NULL",
-        [],
-        |row| row.get(0),
-    )?;
-
-    let completed_chunks: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM chunks c
-         JOIN files f ON f.id = c.file_id
-         WHERE f.vector_indexed_at IS NOT NULL",
-        [],
-        |row| row.get(0),
-    )?;
+    // 둘 다 0이면 chunks JOIN 스캔 자체를 건너뛴다
+    let (pending_chunks, completed_chunks): (i64, i64) = if fts_only_files == 0
+        && vector_indexed_files == 0
+    {
+        (0, 0)
+    } else {
+        conn.prepare_cached(
+                "SELECT COALESCE(SUM(CASE WHEN f.fts_indexed_at IS NOT NULL AND f.vector_indexed_at IS NULL THEN 1 ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN f.vector_indexed_at IS NOT NULL THEN 1 ELSE 0 END), 0)
+                 FROM chunks c
+                 JOIN files f ON f.id = c.file_id
+                 WHERE f.fts_indexed_at IS NOT NULL OR f.vector_indexed_at IS NOT NULL",
+            )?
+            .query_row([], |row| Ok((row.get(0)?, row.get(1)?)))?
+    };
 
     Ok(VectorIndexingStats {
         total_files: total_files as usize,
@@ -392,10 +412,61 @@ pub fn get_vector_indexing_stats(conn: &Connection) -> Result<VectorIndexingStat
 
 /// 벡터 인덱싱 대기 중인 파일 ID 목록 조회
 pub fn get_pending_vector_file_ids(conn: &Connection) -> Result<Vec<i64>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT id FROM files WHERE fts_indexed_at IS NOT NULL AND vector_indexed_at IS NULL ORDER BY id"
     )?;
 
     let results = stmt.query_map([], |row| row.get(0))?;
     results.collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vector_indexing_stats_and_batch_mark_match_exact_counts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("stats.db");
+        crate::db::init_database(&db_path).unwrap();
+        let conn = crate::db::get_connection(&db_path).unwrap();
+
+        // 빈 DB: fast-path (0, 0)
+        let empty = get_vector_indexing_stats(&conn).unwrap();
+        assert_eq!(empty.total_files, 0);
+        assert_eq!(empty.fts_only_files, 0);
+        assert_eq!(empty.vector_indexed_files, 0);
+        assert_eq!(empty.pending_chunks, 0);
+        assert_eq!(empty.completed_chunks, 0);
+
+        let f1 = upsert_file_fts_only_with_garbled(&conn, "/a/1.txt", "1.txt", "txt", 10, 1, false)
+            .unwrap();
+        let f2 = upsert_file_fts_only_with_garbled(&conn, "/a/2.txt", "2.txt", "txt", 10, 1, false)
+            .unwrap();
+        let f3 = upsert_file_fts_only_with_garbled(&conn, "/a/3.txt", "3.txt", "txt", 10, 1, true)
+            .unwrap();
+
+        for (fid, n) in [(f1, 3usize), (f2, 2usize), (f3, 4usize)] {
+            for ci in 0..n {
+                crate::db::insert_chunk(&conn, fid, ci, "본문", 0, 10, None, None, None, None)
+                    .unwrap();
+            }
+        }
+
+        let before = get_vector_indexing_stats(&conn).unwrap();
+        assert_eq!(before.total_files, 3);
+        assert_eq!(before.fts_only_files, 3);
+        assert_eq!(before.vector_indexed_files, 0);
+        assert_eq!(before.pending_chunks, 9);
+        assert_eq!(before.completed_chunks, 0);
+
+        // 배치 마킹: f1, f2 완료
+        mark_files_vector_indexed_batch(&conn, &[f1, f2]).unwrap();
+        let after = get_vector_indexing_stats(&conn).unwrap();
+        assert_eq!(after.total_files, 3);
+        assert_eq!(after.fts_only_files, 1);
+        assert_eq!(after.vector_indexed_files, 2);
+        assert_eq!(after.pending_chunks, 4);
+        assert_eq!(after.completed_chunks, 5);
+    }
 }

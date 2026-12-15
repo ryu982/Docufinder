@@ -13,9 +13,18 @@ pub trait TextTokenizer: Send + Sync {
     /// 텍스트를 토큰 목록으로 분해
     fn tokenize(&self, text: &str) -> Vec<String>;
 
+    /// FTS5 원문 뒤에 추가로 인덱싱할 순수 추가 형태소만 반환.
+    ///
+    /// `db::insert_chunk` 가 원문 `content` 를 이미 FTS5 에 넣으므로, 원문에 그대로
+    /// 존재하는 어절을 다시 넣으면 FTS5 색인이 ~40% 비대해지고 쓰기 비용이 증가한다.
+    /// 기본 구현은 `tokenize` 로 폴백하며, `LinderaKoTokenizer` 가 중복 제외 버전을 제공한다.
+    fn tokenize_fts_extra(&self, text: &str) -> Vec<String> {
+        self.tokenize(text)
+    }
+
     /// FTS5 저장용 토큰화된 문자열 반환 (공백 구분)
     fn tokenize_for_fts(&self, text: &str) -> String {
-        self.tokenize(text).join(" ")
+        self.tokenize_fts_extra(text).join(" ")
     }
 
     /// 검색 쿼리 토큰화 (FTS5 prefix 매칭용)

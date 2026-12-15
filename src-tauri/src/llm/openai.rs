@@ -10,10 +10,29 @@
 use super::{GenerateConfig, LlmProvider, LlmResponse};
 use std::io::BufRead;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::LazyLock;
 use std::time::Duration;
 
+const RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-const READ_TIMEOUT: Duration = Duration::from_secs(300); // 사내 LLM 은 첫 토큰까지 시간이 더 길 수 있음
+const SEND_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+// 사내 LLM(vLLM·Ollama 등)은 첫 토큰(TTFT)까지 시간이 더 길 수 있어 여유를 두되 무한 hang 차단
+const RECV_RESPONSE_TIMEOUT: Duration = Duration::from_secs(90);
+const READ_TIMEOUT: Duration = Duration::from_secs(240);
+const GLOBAL_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// 프로세스 전역 keep-alive HTTP 에이전트 (TCP/TLS 핸드셰이크 재사용)
+static OPENAI_AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
+    let config = ureq::Agent::config_builder()
+        .timeout_resolve(Some(RESOLVE_TIMEOUT))
+        .timeout_connect(Some(CONNECT_TIMEOUT))
+        .timeout_send_request(Some(SEND_REQUEST_TIMEOUT))
+        .timeout_recv_response(Some(RECV_RESPONSE_TIMEOUT))
+        .timeout_recv_body(Some(READ_TIMEOUT))
+        .timeout_global(Some(GLOBAL_TIMEOUT))
+        .build();
+    ureq::Agent::new_with_config(config)
+});
 
 pub struct OpenAiCompatibleClient {
     base_url: String,
@@ -42,12 +61,8 @@ impl OpenAiCompatibleClient {
         }
     }
 
-    fn build_agent() -> ureq::Agent {
-        let config = ureq::Agent::config_builder()
-            .timeout_connect(Some(CONNECT_TIMEOUT))
-            .timeout_recv_body(Some(READ_TIMEOUT))
-            .build();
-        ureq::Agent::new_with_config(config)
+    fn agent() -> &'static ureq::Agent {
+        &OPENAI_AGENT
     }
 
     fn build_request_body(
@@ -56,9 +71,17 @@ impl OpenAiCompatibleClient {
         config: &GenerateConfig,
         stream: bool,
     ) -> serde_json::Value {
+        let mut messages = Vec::with_capacity(2);
+        if let Some(ref sys) = config.system_prompt {
+            if !sys.is_empty() {
+                messages.push(serde_json::json!({ "role": "system", "content": sys }));
+            }
+        }
+        messages.push(serde_json::json!({ "role": "user", "content": prompt }));
+
         serde_json::json!({
             "model": self.model,
-            "messages": [{ "role": "user", "content": prompt }],
+            "messages": messages,
             "temperature": config.temperature,
             "max_tokens": config.max_tokens,
             "stream": stream,
@@ -84,10 +107,9 @@ impl OpenAiCompatibleClient {
 impl LlmProvider for OpenAiCompatibleClient {
     fn generate(&self, prompt: &str, config: &GenerateConfig) -> Result<LlmResponse, String> {
         let url = self.endpoint();
-        let agent = Self::build_agent();
         let body = self.build_request_body(prompt, config, false);
 
-        let mut response = agent
+        let mut response = Self::agent()
             .post(&url)
             .header("Authorization", &format!("Bearer {}", self.api_key))
             .send_json(&body)
@@ -131,10 +153,9 @@ impl LlmProvider for OpenAiCompatibleClient {
         cancel: &AtomicBool,
     ) -> Result<LlmResponse, String> {
         let url = self.endpoint();
-        let agent = Self::build_agent();
         let body = self.build_request_body(prompt, config, true);
 
-        let response = agent
+        let response = Self::agent()
             .post(&url)
             .header("Authorization", &format!("Bearer {}", self.api_key))
             .send_json(&body)
@@ -219,5 +240,56 @@ impl LlmProvider for OpenAiCompatibleClient {
             prompt_tokens,
             completion_tokens,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_request_body_separates_system_message() {
+        let client = OpenAiCompatibleClient::new(
+            "http://localhost:8000".to_string(),
+            "key".to_string(),
+            "qwen3.6-35b-a3b".to_string(),
+        );
+        let cfg = GenerateConfig {
+            temperature: 0.2,
+            max_tokens: 512,
+            system_prompt: Some("시스템 지시문".to_string()),
+            thinking_budget: None,
+        };
+        let body = client.build_request_body("질문 본문", &cfg, true);
+        let msgs = body["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0]["role"], "system");
+        assert_eq!(msgs[0]["content"], "시스템 지시문");
+        assert_eq!(msgs[1]["role"], "user");
+        assert_eq!(msgs[1]["content"], "질문 본문");
+        assert_eq!(body["stream"], true);
+    }
+
+    #[test]
+    fn build_request_body_omits_system_when_none() {
+        let client = OpenAiCompatibleClient::new(
+            "http://localhost:8000/v1/".to_string(),
+            "key".to_string(),
+            "local-model".to_string(),
+        );
+        assert_eq!(
+            client.endpoint(),
+            "http://localhost:8000/v1/chat/completions"
+        );
+        let cfg = GenerateConfig {
+            temperature: 0.3,
+            max_tokens: 1024,
+            system_prompt: None,
+            thinking_budget: None,
+        };
+        let body = client.build_request_body("사용자 입력", &cfg, false);
+        let msgs = body["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0]["role"], "user");
     }
 }

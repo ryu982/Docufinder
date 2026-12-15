@@ -10,9 +10,7 @@ mod metadata_scan;
 mod save;
 
 pub use metadata_scan::{scan_metadata_only, MetadataScanProgress, MetadataScanResult};
-pub(crate) use save::{
-    index_file_fts_only_no_tx, index_file_fts_only_no_tx_opts, save_document_to_db_fts_only_no_tx,
-};
+pub(crate) use save::{index_file_fts_only_no_tx_opts, save_document_to_db_fts_only_no_tx};
 
 use crate::constants::{METADATA_EXCLUDED_EXTENSIONS, OCR_IMAGE_EXTENSIONS, SUPPORTED_EXTENSIONS};
 use crate::ocr::OcrEngine;
@@ -54,6 +52,11 @@ pub(crate) static FTS_TOKENIZER: Lazy<Option<LinderaKoTokenizer>> =
         }
     });
 
+/// 공유 FTS 토크나이저 참조 반환 (WatchManager 등 단건 저장 경로용)
+pub(crate) fn fts_tokenizer_ref() -> Option<&'static dyn TextTokenizer> {
+    FTS_TOKENIZER.as_ref().map(|t| t as &dyn TextTokenizer)
+}
+
 thread_local! {
     /// 파싱 풀 스레드 전용 토크나이저 (T3-3). LinderaKoTokenizer 는 내부 Mutex 로
     /// 동시 tokenize 가 직렬화되므로 전역 FTS_TOKENIZER 공유로는 병렬 이득이 없다.
@@ -86,7 +89,7 @@ pub(crate) fn tokenize_chunks_in_parse_pool(
                 .iter()
                 .map(|chunk| {
                     let content = &chunk.content;
-                    match catch_unwind(AssertUnwindSafe(|| tok.tokenize(content))) {
+                    match catch_unwind(AssertUnwindSafe(|| tok.tokenize_fts_extra(content))) {
                         Ok(morphemes) => Some(morphemes.join(" ")),
                         Err(_) => None,
                     }
@@ -328,16 +331,50 @@ fn index_folder_fts_impl(
 
     if !metadata_docs.is_empty() {
         tracing::info!(
-            "[FTS] Storing metadata for {} document files",
+            "[FTS] Storing metadata for {} document files (skipping unchanged)",
             metadata_docs.len()
         );
         let _ = conn.execute_batch("BEGIN");
-        for (i, path) in metadata_docs.iter().enumerate() {
+        let mut written = 0usize;
+        for path in &metadata_docs {
             if cancel_flag.load(Ordering::Acquire) {
                 break;
             }
+            // scan_metadata_only 직후 또는 resume 경로에서 이미 동일 (size, modified_at) 로
+            // 저장된 메타 전용 파일은 재업서트 + lineage 재계산을 건너뛴다.
+            let path_str = path.to_string_lossy();
+            let already_same = std::fs::metadata(path)
+                .ok()
+                .and_then(|meta| {
+                    let disk_size = i64::try_from(meta.len()).unwrap_or(i64::MAX);
+                    let disk_mtime = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or(0);
+                    let row: Option<(i64, i64, Option<String>)> = conn
+                        .prepare_cached(
+                            "SELECT size, modified_at, lineage_id FROM files WHERE path = ?1 AND fts_indexed_at IS NULL",
+                        )
+                        .ok()?
+                        .query_row([path_str.as_ref()], |r| {
+                            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                        })
+                        .ok();
+                    Some(matches!(
+                        row,
+                        Some((s, m, Some(_))) if s == disk_size && m == disk_mtime
+                    ))
+                })
+                .unwrap_or(false);
+            if already_same {
+                continue;
+            }
+
             let _ = save_file_metadata_only(conn, path, vector_index.as_deref());
-            if (i + 1) % TRANSACTION_BATCH_SIZE == 0 {
+            written += 1;
+            if written.is_multiple_of(TRANSACTION_BATCH_SIZE) {
                 if let Err(e) = conn.execute_batch("COMMIT; BEGIN") {
                     tracing::warn!("Metadata batch commit failed: {}", e);
                     if conn.is_autocommit() {

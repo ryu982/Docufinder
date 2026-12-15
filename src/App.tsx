@@ -154,8 +154,9 @@ function AppContent() {
   }, [updater.state.phase]);
 
   const executeAiQuery = useCallback(() => {
+    if (!search.query.trim() || search.isAiStreaming) return;
     search.askAi(search.query, search.filters.searchScope);
-  }, [search.askAi, search.query, search.filters.searchScope]);
+  }, [search.askAi, search.query, search.filters.searchScope, search.isAiStreaming]);
 
   // ── Submit handler (paradigm-aware) ──
   const handleSubmitQuery = useCallback(() => {
@@ -390,13 +391,14 @@ function AppContent() {
 
   // AI 예시 질문 클릭 — 인라인 화살표면 memo(AiAnswerPanel)가 매 렌더 깨져 답을 다시 파싱했다
   const handleAiExampleClick = useCallback((text: string) => {
+    if (!text.trim() || search.isAiStreaming) return;
     search.setQuery(text);
     if (!isAiDisclaimerAccepted()) {
       setShowAiDisclaimer(true);
     } else {
       search.askAi(text, search.filters.searchScope);
     }
-  }, [search.setQuery, search.askAi, search.filters.searchScope]);
+  }, [search.setQuery, search.askAi, search.filters.searchScope, search.isAiStreaming]);
 
   // ── 0건 제안 칩 콜백 ──
   // 자연어 필터(날짜/파일타입/제외)를 떼고 파싱된 키워드만 즉시 모드로 재검색
@@ -661,7 +663,7 @@ function AppContent() {
               onQueryChange={search.handleQueryChange}
               onCompositionStart={handleCompositionStart}
               onCompositionEnd={handleCompositionEnd}
-              isLoading={search.isLoading}
+              isLoading={search.paradigm === "question" ? search.isAiStreaming : search.isLoading}
               status={idx.status}
               resultCount={search.filteredResults.length}
               onExpand={search.handleExpand}
@@ -707,7 +709,7 @@ function AppContent() {
               onQueryChange={search.handleQueryChange}
               onCompositionStart={handleCompositionStart}
               onCompositionEnd={handleCompositionEnd}
-              isLoading={search.isLoading}
+              isLoading={search.paradigm === "question" ? search.isAiStreaming : search.isLoading}
               resultCount={search.filteredResults.length}
               searchTime={search.searchTime}
               paradigm={search.paradigm}

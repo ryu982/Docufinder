@@ -250,11 +250,12 @@ async fn run_batch(batch_id: String, paths: Vec<String>, app_handle: AppHandle) 
         }
     }
 
-    // 배치 전체 종료 → watcher 재개 (1회)
+    // 배치 전체 종료 → watcher 재개 (1회) + last_sync_at 갱신 (직후 periodic_sync 재스캔 방지)
     let db_path = state_handle.read().ok().map(|c| c.db_path.clone());
     if let Some(db_path) = db_path {
         resume_watching(&state_handle, &db_path);
     }
+    mark_sync_done_now(&state_handle);
 
     controller.finish();
     let final_state = controller.snapshot();
@@ -382,7 +383,7 @@ async fn run_folder_index_job_batch(
         )
         .await;
 
-    refresh_filename_cache(state);
+    // FilenameCache 갱신은 상위 `run_batch` 의 `cache_refresh` 단계에서 1회만 수행 (중복 풀로드 제거)
 
     match result {
         Ok(r) => {

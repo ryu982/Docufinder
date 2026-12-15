@@ -19,6 +19,13 @@ interface FileQaSectionProps {
   filePath: string;
 }
 
+const FILE_QA_ERROR_COOLDOWN_MS = 2000;
+const FILE_QA_DUPLICATE_TTL_MS = 5 * 60 * 1000;
+
+function normalizeFileQaKey(filePath: string, q: string): string {
+  return `${filePath}::${q.trim().replace(/\s+/g, " ").toLowerCase()}`;
+}
+
 export const FileQaSection = memo(function FileQaSection({ filePath }: FileQaSectionProps) {
   const [question, setQuestion] = useState("");
   const [answer, setAnswer] = useState("");
@@ -27,6 +34,27 @@ export const FileQaSection = memo(function FileQaSection({ filePath }: FileQaSec
   const [analysis, setAnalysis] = useState<AiAnalysis | null>(null);
   const unlistenRef = useRef<UnlistenFn[]>([]);
   const requestIdRef = useRef("");
+  const inFlightRef = useRef(false);
+  const lastSuccessRef = useRef<{ key: string; at: number } | null>(null);
+  const lastErrorAtRef = useRef(0);
+  const pendingTokensRef = useRef("");
+  const rafIdRef = useRef<number | null>(null);
+
+  const flushPendingTokens = useCallback(() => {
+    rafIdRef.current = null;
+    const chunk = pendingTokensRef.current;
+    if (!chunk) return;
+    pendingTokensRef.current = "";
+    setAnswer((prev) => prev + chunk);
+  }, []);
+
+  const clearTokenBuffer = useCallback(() => {
+    pendingTokensRef.current = "";
+    if (rafIdRef.current !== null) {
+      cancelAnimationFrame(rafIdRef.current);
+      rafIdRef.current = null;
+    }
+  }, []);
 
   // Tauri 이벤트 리스너 (StrictMode 중복 방지: cancelled flag)
   useEffect(() => {
@@ -36,20 +64,34 @@ export const FileQaSection = memo(function FileQaSection({ filePath }: FileQaSec
       const u1 = await listen<{ request_id: string; token: string }>("ai-file-token", (e) => {
         if (cancelled) return;
         if (e.payload.request_id !== requestIdRef.current) return;
-        setAnswer((prev) => prev + e.payload.token);
+        pendingTokensRef.current += e.payload.token;
+        if (rafIdRef.current === null) {
+          rafIdRef.current = requestAnimationFrame(flushPendingTokens);
+        }
       });
       const u2 = await listen<AiAnalysis & { request_id: string }>("ai-file-complete", (e) => {
         if (cancelled) return;
         if (e.payload.request_id !== requestIdRef.current) return;
+        clearTokenBuffer();
         const { request_id: _, ...a } = e.payload;
-        setAnalysis(a as AiAnalysis);
+        const completed = a as AiAnalysis;
+        // 백엔드 캐시 히트 시 ai-file-token 없이 ai-file-complete 만 도착하므로 답변 직접 반영
+        if (completed.answer) {
+          setAnswer(completed.answer);
+        }
+        setAnalysis(completed);
         setLoading(false);
+        inFlightRef.current = false;
       });
       const u3 = await listen<{ request_id: string; error: string }>("ai-file-error", (e) => {
         if (cancelled) return;
         if (e.payload.request_id !== requestIdRef.current) return;
+        clearTokenBuffer();
+        lastSuccessRef.current = null;
+        lastErrorAtRef.current = Date.now();
         setError(e.payload.error);
         setLoading(false);
+        inFlightRef.current = false;
       });
 
       if (cancelled) {
@@ -61,34 +103,69 @@ export const FileQaSection = memo(function FileQaSection({ filePath }: FileQaSec
     setup();
     return () => {
       cancelled = true;
+      clearTokenBuffer();
+      if (inFlightRef.current) {
+        inFlightRef.current = false;
+        invoke("cancel_ai_file").catch(() => {});
+      }
       unlistenRef.current.forEach((fn) => fn());
       unlistenRef.current = [];
     };
-  }, []);
+  }, [flushPendingTokens, clearTokenBuffer]);
 
-  // 파일 변경 시 초기화
+  // 파일 변경 시 진행 중 스트림 취소 + 상태 초기화
   useEffect(() => {
+    if (inFlightRef.current) {
+      inFlightRef.current = false;
+      invoke("cancel_ai_file").catch(() => {});
+    }
+    clearTokenBuffer();
+    lastSuccessRef.current = null;
+    lastErrorAtRef.current = 0;
     setAnswer("");
     setAnalysis(null);
     setError(null);
     setLoading(false);
     requestIdRef.current = "";
-  }, [filePath]);
+  }, [filePath, clearTokenBuffer]);
 
   const handleSubmit = useCallback(() => {
-    if (!filePath || !question.trim() || loading) return;
+    const trimmed = question.trim();
+    if (!filePath || !trimmed || loading || inFlightRef.current) return;
+
+    const now = Date.now();
+    if (lastErrorAtRef.current > 0 && now - lastErrorAtRef.current < FILE_QA_ERROR_COOLDOWN_MS) {
+      return;
+    }
+
+    const key = normalizeFileQaKey(filePath, trimmed);
+    if (
+      lastSuccessRef.current &&
+      lastSuccessRef.current.key === key &&
+      now - lastSuccessRef.current.at < FILE_QA_DUPLICATE_TTL_MS
+    ) {
+      return;
+    }
+
     const rid = crypto.randomUUID();
     requestIdRef.current = rid;
+    inFlightRef.current = true;
+    lastSuccessRef.current = { key, at: now };
+    clearTokenBuffer();
     setAnswer("");
     setAnalysis(null);
     setError(null);
     setLoading(true);
 
-    invoke("ask_ai_file", { filePath, query: question, requestId: rid }).catch((e) => {
+    invoke("ask_ai_file", { filePath, query: trimmed, requestId: rid }).catch((e) => {
+      if (requestIdRef.current !== rid) return;
+      lastSuccessRef.current = null;
+      lastErrorAtRef.current = Date.now();
+      inFlightRef.current = false;
       setError(getErrorMessage(e));
       setLoading(false);
     });
-  }, [filePath, question, loading]);
+  }, [filePath, question, loading, clearTokenBuffer]);
 
   const hasAnswer = answer || loading;
   // 질문을 타이핑할 때마다(이 컴포넌트 리렌더) 완성된 답변을 다시 파싱하지 않게
@@ -119,7 +196,12 @@ export const FileQaSection = memo(function FileQaSection({ filePath }: FileQaSec
           value={question}
           onChange={(e) => setQuestion(e.target.value)}
           onKeyDown={(e) => {
-            if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+            if (
+              e.key === "Enter" &&
+              !e.repeat &&
+              !e.nativeEvent.isComposing &&
+              e.keyCode !== 229
+            ) {
               e.preventDefault();
               handleSubmit();
             }
@@ -199,7 +281,13 @@ export const FileQaSection = memo(function FileQaSection({ filePath }: FileQaSec
           {analysis && (
             <div className="mt-3 pt-2 border-t flex items-center" style={{ borderColor: "var(--color-border)" }}>
               <button
-                onClick={() => { setAnswer(""); setAnalysis(null); setError(null); setQuestion(""); }}
+                onClick={() => {
+                  lastSuccessRef.current = null;
+                  setAnswer("");
+                  setAnalysis(null);
+                  setError(null);
+                  setQuestion("");
+                }}
                 className="text-2xs px-2 py-0.5 rounded-lg transition-colors hover:bg-[var(--color-bg-tertiary)]"
                 style={{ color: "var(--color-text-muted)" }}
               >

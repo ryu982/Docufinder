@@ -334,6 +334,11 @@ impl WatchManager {
         let mut pending_files: HashSet<PathBuf> = HashSet::new();
         let mut last_event_time = std::time::Instant::now();
         let debounce_duration = Duration::from_millis(500);
+        // raw notify::Event 폭주 시 매 이벤트마다 Settings+45 String clone 을 피하기 위해
+        // 2초 주기로 설정 스냅샷을 재사용한다.
+        let mut cached_settings = (ctx.runtime_settings)();
+        let mut settings_refreshed_at = std::time::Instant::now();
+        const SETTINGS_CACHE_TTL: Duration = Duration::from_secs(2);
 
         loop {
             // stop 신호 확인
@@ -345,11 +350,14 @@ impl WatchManager {
             // 이벤트 수신 (타임아웃 포함)
             match event_rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(event) => {
-                    let runtime_settings = (ctx.runtime_settings)();
+                    if settings_refreshed_at.elapsed() >= SETTINGS_CACHE_TTL {
+                        cached_settings = (ctx.runtime_settings)();
+                        settings_refreshed_at = std::time::Instant::now();
+                    }
                     Self::collect_files_from_event(
                         &event,
                         &mut pending_files,
-                        &runtime_settings.excluded_dirs,
+                        &cached_settings.excluded_dirs,
                     );
                     last_event_time = std::time::Instant::now();
                 }
@@ -390,7 +398,7 @@ impl WatchManager {
         }
     }
 
-    /// 이벤트에서 처리할 파일 수집 (모든 확장자, 임시/숨김 파일/제외 디렉토리만 제외)
+    /// 이벤트에서 처리할 파일 수집 (임시/숨김/시스템/제외 확장자/제외 디렉토리 차단)
     fn collect_files_from_event(
         event: &Event,
         pending: &mut HashSet<PathBuf>,
@@ -406,6 +414,18 @@ impl WatchManager {
             // Windows 시스템 파일 (ntuser.dat.LOG2 등이 끊임없이 이벤트 발생시킴)
             if crate::indexer::exclusions::is_excluded_system_file(file_name) {
                 continue;
+            }
+
+            // .tmp / .log / .db-wal / .cache / .dll / .exe 등 메타 제외 확장자 차단
+            // (종전에는 워처 필터가 누락되어 앱 자체 WAL/로그나 브라우저 캐시가 500ms마다 인덱싱됨)
+            if !path.is_dir() {
+                if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+                    let ext_lower = ext.to_ascii_lowercase();
+                    if crate::constants::METADATA_EXCLUDED_EXTENSIONS.contains(&ext_lower.as_str())
+                    {
+                        continue;
+                    }
+                }
             }
 
             // .gitignore 매치 — 개발 프로젝트의 node_modules/target/dist 등이 발생시키는
@@ -464,14 +484,17 @@ impl WatchManager {
 
     /// 대기 중인 파일들 처리
     ///
-    /// 삭제 파일은 개별 처리, 존재 파일은 배치 트랜잭션으로 묶어 fsync 횟수 감소
+    /// - 삭제는 배치 트랜잭션으로 묶어 N회 fsync → 1회 fsync.
+    /// - 문서 파싱(`parse_file` — kordoc/PDF/OCR)은 SQLite 트랜잭션 **바깥**에서 수행해
+    ///   파싱 중 DB 쓰기 락 점유(`SQLITE_BUSY`)를 원천 차단한다.
+    /// - 실제 변경 건수가 0이면 프론트 리프레시 이벤트와 벡터 워커 트리거를 생략한다.
     fn process_pending_files(pending: &mut HashSet<PathBuf>, ctx: &IndexContext) {
         if pending.is_empty() {
             return;
         }
 
         let file_count = pending.len();
-        tracing::info!("Processing {} changed files", file_count);
+        tracing::debug!("Processing {} changed paths", file_count);
 
         let conn = match db::get_connection(&ctx.db_path) {
             Ok(c) => c,
@@ -493,148 +516,181 @@ impl WatchManager {
             }
         }
 
-        // 1. 삭제 파일 처리 (각각 개별 처리)
-        for path in &to_delete {
-            let path_str = path.to_string_lossy().to_string();
+        // 1. 삭제 파일 처리 (배치 트랜잭션)
+        let mut deleted_count = 0usize;
+        if !to_delete.is_empty() {
+            let mut single_file_deletes: Vec<(String, i64)> = Vec::new();
+            let mut folder_delete_candidates: Vec<String> = Vec::new();
 
-            let file_id: Option<i64> = conn
-                .query_row("SELECT id FROM files WHERE path = ?", [&path_str], |row| {
-                    row.get(0)
-                })
-                .ok();
+            for path in &to_delete {
+                let path_str = path.to_string_lossy().to_string();
+                let file_id: Option<i64> = conn
+                    .prepare_cached("SELECT id FROM files WHERE path = ?")
+                    .and_then(|mut s| s.query_row([&path_str], |row| row.get(0)))
+                    .ok();
 
-            if let Some(vi) = ctx.vector_index.get() {
-                if let Ok(chunk_ids) = db::get_chunk_ids_for_path(&conn, &path_str) {
-                    for chunk_id in chunk_ids {
-                        if let Err(e) = vi.remove(chunk_id) {
-                            tracing::debug!("Failed to remove vector {}: {}", chunk_id, e);
-                        }
-                    }
-                }
-            }
-
-            let path_str_ref = &path_str;
-            if let Err(e) = db::retry_on_busy(|| db::delete_file(&conn, path_str_ref)) {
-                tracing::warn!("Failed to delete file from DB: {}", e);
-            } else {
                 if let Some(fid) = file_id {
-                    ctx.filename_cache.remove(fid);
-                }
-                tracing::info!("Deleted from index + cache: {}", path_str);
-            }
-
-            // 폴더째 지워지거나 옮겨지면 이벤트는 폴더 경로 하나로만 온다. 그 아래 파일 행도 지운다.
-            // 색인된 파일 경로였다면 폴더가 아니니 건너뛴다 — 이 조회는 LIKE 라 files 를 통째로 훑어,
-            // 대량 삭제(Shift+Del·네트워크 공유 끊김)에서 파일마다 돌면 감시 스레드가 몇 분씩 멈췄다.
-            let under = if file_id.is_none() {
-                db::get_file_and_chunk_ids_in_folder(&conn, &path_str)
-            } else {
-                Ok(Vec::new())
-            };
-            if let Ok(under) = under {
-                if !under.is_empty() {
                     if let Some(vi) = ctx.vector_index.get() {
-                        for chunk_id in under.iter().flat_map(|(_, ids)| ids.iter()) {
-                            let _ = vi.remove(*chunk_id);
+                        if let Ok(chunk_ids) = db::get_chunk_ids_for_path(&conn, &path_str) {
+                            for chunk_id in chunk_ids {
+                                if let Err(e) = vi.remove(chunk_id) {
+                                    tracing::debug!("Failed to remove vector {}: {}", chunk_id, e);
+                                }
+                            }
                         }
                     }
-                    match db::retry_on_busy(|| db::delete_files_in_folder(&conn, path_str_ref)) {
-                        Ok(n) => {
-                            for (fid, _) in &under {
-                                ctx.filename_cache.remove(*fid);
-                            }
-                            tracing::info!(
-                                "Deleted {} files under removed folder: {}",
-                                n,
-                                path_str
-                            );
+                    single_file_deletes.push((path_str, fid));
+                } else {
+                    // DB에 없는 경로: 하위 파일이 있을 가능성이 있는 폴더 삭제만 후보로 둔다.
+                    folder_delete_candidates.push(path_str);
+                }
+            }
+
+            if !single_file_deletes.is_empty() {
+                let _ = conn.execute_batch("BEGIN IMMEDIATE");
+                for (path_str, fid) in &single_file_deletes {
+                    match db::delete_file_no_tx(&conn, path_str) {
+                        Ok(n) if n > 0 => {
+                            ctx.filename_cache.remove(*fid);
+                            deleted_count += n;
+                            tracing::info!("Deleted from index + cache: {}", path_str);
                         }
-                        Err(e) => {
-                            tracing::warn!("Failed to delete files under {}: {}", path_str, e)
+                        Ok(_) => {}
+                        Err(e) => tracing::warn!("Failed to delete file from DB: {}", e),
+                    }
+                }
+                let _ = conn.execute_batch("COMMIT");
+            }
+
+            for path_str in &folder_delete_candidates {
+                let under = db::get_file_and_chunk_ids_in_folder(&conn, path_str);
+                if let Ok(under) = under {
+                    if !under.is_empty() {
+                        if let Some(vi) = ctx.vector_index.get() {
+                            for chunk_id in under.iter().flat_map(|(_, ids)| ids.iter()) {
+                                let _ = vi.remove(*chunk_id);
+                            }
+                        }
+                        match db::retry_on_busy(|| db::delete_files_in_folder(&conn, path_str)) {
+                            Ok(n) => {
+                                for (fid, _) in &under {
+                                    ctx.filename_cache.remove(*fid);
+                                }
+                                deleted_count += n;
+                                tracing::info!(
+                                    "Deleted {} files under removed folder: {}",
+                                    n,
+                                    path_str
+                                );
+                            }
+                            Err(e) => {
+                                tracing::warn!("Failed to delete files under {}: {}", path_str, e)
+                            }
                         }
                     }
                 }
             }
         }
 
-        // 2. 존재하는 파일들 배치 트랜잭션 (파일당 개별 fsync → 50개 배치 1회 fsync)
+        // 2. 존재하는 파일: 1단계(트랜잭션 바깥)에서 무변경 스킵 + 문서 파싱 수행
+        let mut parsed_docs: Vec<(PathBuf, crate::parsers::ParsedDocument)> = Vec::new();
+        let mut meta_to_save: Vec<PathBuf> = Vec::new();
+
         if !to_index.is_empty() {
-            const INCREMENTAL_BATCH_SIZE: usize = 50;
-            let _ = conn.execute_batch("BEGIN");
-            let mut batch_count = 0;
-            let mut indexed_paths: Vec<String> = Vec::new();
+            let ocr_ref = ctx.ocr_engine.get().map(|a| a.as_ref());
 
             for path in &to_index {
-                // 파일 크기 제한 체크 — 초과 시 메타데이터만 저장
-                if runtime_settings.max_file_size_mb > 0 {
-                    if let Ok(metadata) = std::fs::metadata(path) {
-                        let size_mb = metadata.len() / (1024 * 1024);
-                        if size_mb > runtime_settings.max_file_size_mb {
-                            tracing::info!(
-                                "[WatchManager] File too large ({}MB > {}MB), metadata only: {}",
-                                size_mb,
-                                runtime_settings.max_file_size_mb,
-                                path.display()
-                            );
-                            Self::cleanup_stale_vectors(&conn, path, ctx.vector_index.get());
-                            if let Ok(path_str) =
-                                pipeline::save_file_metadata_and_cache(&conn, path)
-                            {
-                                indexed_paths.push(path_str);
-                            }
-                            batch_count += 1;
-                            if batch_count >= INCREMENTAL_BATCH_SIZE {
-                                if let Err(e) = conn.execute_batch("COMMIT; BEGIN") {
-                                    tracing::warn!("Incremental batch commit failed: {}", e);
-                                    if conn.is_autocommit() {
-                                        let _ = conn.execute_batch("BEGIN");
-                                    }
-                                }
-                                batch_count = 0;
-                            }
-                            continue;
-                        }
-                    }
-                }
-
                 let ext = path
                     .extension()
                     .and_then(|e| e.to_str())
                     .unwrap_or("")
                     .to_lowercase();
+
+                // 방어: move-in 폴더 수집 등에서 섞여 들어온 제외 확장자 2차 차단
+                if crate::constants::METADATA_EXCLUDED_EXTENSIONS.contains(&ext.as_str()) {
+                    continue;
+                }
+
+                // 파일 크기 제한 체크 — 초과 시 메타데이터만 저장
+                let over_size_limit = runtime_settings.max_file_size_mb > 0
+                    && std::fs::metadata(path)
+                        .map(|m| m.len() / (1024 * 1024) > runtime_settings.max_file_size_mb)
+                        .unwrap_or(false);
+
                 let is_ocr_image =
                     ctx.ocr_engine.get().is_some() && OCR_IMAGE_EXTENSIONS.contains(&ext.as_str());
 
-                if SUPPORTED_EXTENSIONS.contains(&ext.as_str()) || is_ocr_image {
-                    // Modify 이벤트는 속성/메타데이터 변경만으로도 발생하므로,
-                    // 이미 FTS 인덱싱된 파일이 (size, modified_at) 모두 동일하면
-                    // 재파싱(+vector_indexed_at 리셋 → 재임베딩)을 스킵
+                if !over_size_limit
+                    && (SUPPORTED_EXTENSIONS.contains(&ext.as_str()) || is_ocr_image)
+                {
                     if Self::is_unchanged_since_fts_index(&conn, path) {
-                        tracing::debug!("[WatchManager] Unchanged, skip reparse: {:?}", path);
+                        tracing::debug!("[WatchManager] Unchanged FTS file, skip: {:?}", path);
                         continue;
                     }
-                    let ocr_ref = ctx.ocr_engine.get().map(|a| a.as_ref());
-                    let vi_ref = ctx.vector_index.get().map(|a| a.as_ref());
-                    match pipeline::index_file_fts_only_no_tx(&conn, path, ocr_ref, vi_ref) {
-                        Ok(result) => {
-                            indexed_paths.push(result.file_path.clone());
-                            tracing::info!(
-                                "[FTS] Indexed: {} ({} chunks)",
-                                result.file_path,
-                                result.chunks_count
-                            );
+                    // SQLite 쓰기 락 밖에서 파싱 수행 (kordoc/PDF/OCR 중 DB 블로킹 방지)
+                    match crate::parsers::parse_file(path, ocr_ref) {
+                        Ok(doc) => parsed_docs.push((path.clone(), doc)),
+                        Err(crate::parsers::ParseError::CloudPlaceholder(_)) => {
+                            if !Self::is_unchanged_metadata_file(&conn, path) {
+                                meta_to_save.push(path.clone());
+                            }
                         }
                         Err(e) => {
-                            tracing::warn!("Failed to index {:?}: {}", path, e);
+                            tracing::warn!("Failed to parse {:?}: {}", path, e);
                         }
                     }
                 } else {
-                    Self::cleanup_stale_vectors(&conn, path, ctx.vector_index.get());
-                    if let Ok(path_str) = pipeline::save_file_metadata_and_cache(&conn, path) {
+                    // 메타데이터 전용 / 대용량 파일도 (size, modified_at) 동일하면 재쓰기·lineage 생략
+                    if Self::is_unchanged_metadata_file(&conn, path) {
+                        tracing::debug!("[WatchManager] Unchanged metadata file, skip: {:?}", path);
+                        continue;
+                    }
+                    meta_to_save.push(path.clone());
+                }
+            }
+        }
+
+        // 3. 2단계(짧은 배치 트랜잭션)로 DB 저장 + FilenameCache 갱신
+        let mut indexed_paths: Vec<String> = Vec::new();
+        let fts_docs_saved = !parsed_docs.is_empty();
+
+        if !parsed_docs.is_empty() || !meta_to_save.is_empty() {
+            const INCREMENTAL_BATCH_SIZE: usize = 50;
+            let _ = conn.execute_batch("BEGIN");
+            let mut batch_count = 0usize;
+            let vi_ref = ctx.vector_index.get().map(|a| a.as_ref());
+            let tok_ref = pipeline::fts_tokenizer_ref();
+
+            for (path, doc) in parsed_docs {
+                match pipeline::save_document_to_db_fts_only_no_tx(
+                    &conn, &path, doc, tok_ref, vi_ref, None,
+                ) {
+                    Ok(chunks_count) => {
+                        let path_str = path.to_string_lossy().to_string();
+                        tracing::info!("[FTS] Indexed: {} ({} chunks)", path_str, chunks_count);
                         indexed_paths.push(path_str);
                     }
+                    Err(e) => {
+                        tracing::warn!("Failed to save {:?}: {}", path, e);
+                    }
                 }
+                batch_count += 1;
+                if batch_count >= INCREMENTAL_BATCH_SIZE {
+                    if let Err(e) = conn.execute_batch("COMMIT; BEGIN") {
+                        tracing::warn!("Incremental batch commit failed: {}", e);
+                        if conn.is_autocommit() {
+                            let _ = conn.execute_batch("BEGIN");
+                        }
+                    }
+                    batch_count = 0;
+                }
+            }
 
+            for path in &meta_to_save {
+                Self::cleanup_stale_vectors(&conn, path, ctx.vector_index.get());
+                if let Ok(path_str) = pipeline::save_file_metadata_and_cache(&conn, path) {
+                    indexed_paths.push(path_str);
+                }
                 batch_count += 1;
                 if batch_count >= INCREMENTAL_BATCH_SIZE {
                     if let Err(e) = conn.execute_batch("COMMIT; BEGIN") {
@@ -651,7 +707,6 @@ impl WatchManager {
                 tracing::warn!("Incremental final commit failed: {}", e);
             }
 
-            // FilenameCache 일괄 갱신 (배치 COMMIT 후)
             for path_str in &indexed_paths {
                 if let Ok(entry) = Self::get_filename_entry_from_db(&conn, path_str) {
                     ctx.filename_cache.upsert(entry);
@@ -663,14 +718,25 @@ impl WatchManager {
             );
         }
 
-        // 프론트엔드에 증분 인덱싱 완료 알림
-        if let Some(ref callback) = ctx.on_incremental_update {
-            callback(file_count);
+        let actual_changes = deleted_count + indexed_paths.len();
+        if actual_changes == 0 {
+            tracing::debug!(
+                "[WatchManager] 0 actual changes ({} raw paths skipped) — suppressing events",
+                file_count
+            );
+            return;
         }
 
-        // 벡터 워커 트리거 (FTS 인덱싱 완료 후 pending 벡터 백필)
-        if let Some(ref trigger) = ctx.on_vector_trigger {
-            trigger();
+        // 실제 변경이 있을 때만 프론트엔드 알림 (빈 이벤트로 연쇄 DB 풀스캔 방지)
+        if let Some(ref callback) = ctx.on_incremental_update {
+            callback(actual_changes);
+        }
+
+        // FTS 문서가 실제로 추가/갱신된 경우에만 벡터 워커 트리거
+        if fts_docs_saved {
+            if let Some(ref trigger) = ctx.on_vector_trigger {
+                trigger();
+            }
         }
     }
 
@@ -693,12 +759,6 @@ impl WatchManager {
     }
 
     /// 이미 FTS 인덱싱된 파일이 디스크 stat과 (size, modified_at) 모두 동일한지 확인
-    ///
-    /// notify의 Modify는 속성/메타데이터 변경에도 발생하므로, 내용 무변경 파일의
-    /// 재파싱 + 재임베딩(upsert_file_fts_only의 vector_indexed_at=NULL 리셋)을 차단.
-    /// mtime 해상도 문제(FAT 2초, 네트워크 드라이브)가 있어 mtime과 size가
-    /// **모두** 같을 때만 보수적으로 스킵한다. fts_indexed_at IS NULL인 파일
-    /// (metadata-only 저장 등)은 파싱이 필요하므로 스킵하지 않는다.
     fn is_unchanged_since_fts_index(conn: &rusqlite::Connection, path: &Path) -> bool {
         let Ok(metadata) = std::fs::metadata(path) else {
             return false;
@@ -711,16 +771,48 @@ impl WatchManager {
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
         if disk_mtime == 0 {
-            // mtime 조회 실패 시 보수적으로 재파싱 (DB의 modified_at=0 fallback과 오매칭 방지)
             return false;
         }
-        let path_str = path.to_string_lossy().to_string();
-        conn.query_row(
+        let path_str = path.to_string_lossy();
+        conn.prepare_cached(
             "SELECT 1 FROM files
              WHERE path = ? AND size = ? AND modified_at = ? AND fts_indexed_at IS NOT NULL",
-            rusqlite::params![path_str, disk_size, disk_mtime],
-            |_| Ok(()),
         )
+        .and_then(|mut s| {
+            s.query_row(
+                rusqlite::params![path_str.as_ref(), disk_size, disk_mtime],
+                |_| Ok(()),
+            )
+        })
+        .is_ok()
+    }
+
+    /// 이미 저장된 metadata-only 파일이 디스크 stat과 (size, modified_at) 모두 동일한지 확인
+    fn is_unchanged_metadata_file(conn: &rusqlite::Connection, path: &Path) -> bool {
+        let Ok(metadata) = std::fs::metadata(path) else {
+            return false;
+        };
+        let disk_size = i64::try_from(metadata.len()).unwrap_or(i64::MAX);
+        let disk_mtime = metadata
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        if disk_mtime == 0 {
+            return false;
+        }
+        let path_str = path.to_string_lossy();
+        conn.prepare_cached(
+            "SELECT 1 FROM files
+             WHERE path = ? AND size = ? AND modified_at = ? AND fts_indexed_at IS NULL",
+        )
+        .and_then(|mut s| {
+            s.query_row(
+                rusqlite::params![path_str.as_ref(), disk_size, disk_mtime],
+                |_| Ok(()),
+            )
+        })
         .is_ok()
     }
 
@@ -834,5 +926,52 @@ mod tests {
             &[],
         );
         assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn excluded_temp_and_log_extensions_are_filtered_in_watcher() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp_file = tmp.path().join("cache.tmp");
+        let log_file = tmp.path().join("app.log");
+        let wal_file = tmp.path().join("index.db-wal");
+        let doc_file = tmp.path().join("report.txt");
+        for f in [&tmp_file, &log_file, &wal_file, &doc_file] {
+            std::fs::write(f, "hello").unwrap();
+        }
+
+        let mut pending = HashSet::new();
+        for f in [&tmp_file, &log_file, &wal_file, &doc_file] {
+            WatchManager::collect_files_from_event(
+                &event(EventKind::Create(CreateKind::File), f.clone()),
+                &mut pending,
+                &[],
+            );
+        }
+        assert!(!pending.contains(&tmp_file), ".tmp 는 차단되어야 함");
+        assert!(!pending.contains(&log_file), ".log 는 차단되어야 함");
+        assert!(!pending.contains(&wal_file), ".db-wal 은 차단되어야 함");
+        assert!(pending.contains(&doc_file), "정상 문서는 수집되어야 함");
+    }
+
+    #[test]
+    fn unchanged_metadata_file_is_detected_and_invalidated_on_change() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("watch_test.db");
+        crate::db::init_database(&db_path).unwrap();
+        let conn = crate::db::get_connection(&db_path).unwrap();
+
+        let bin_file = tmp.path().join("archive.bin");
+        std::fs::write(&bin_file, b"12345").unwrap();
+
+        // 최초 저장 전에는 unchanged = false
+        assert!(!WatchManager::is_unchanged_metadata_file(&conn, &bin_file));
+
+        // 메타데이터만 저장 후에는 unchanged = true
+        crate::indexer::collector::save_file_metadata_only(&conn, &bin_file, None).unwrap();
+        assert!(WatchManager::is_unchanged_metadata_file(&conn, &bin_file));
+
+        // 파일 크기 변경 시 unchanged = false
+        std::fs::write(&bin_file, b"1234567890").unwrap();
+        assert!(!WatchManager::is_unchanged_metadata_file(&conn, &bin_file));
     }
 }

@@ -34,9 +34,10 @@ const HWP5_SIGNATURE: &[u8] = b"HWP Document File V5";
 /// 위치의 매치는 본문 데이터의 우연 매치로 간주한다.
 const HWP5_HEADER_MAX_OFFSET: usize = 64 * 1024;
 
-/// HWP5 암호 감지를 위해 읽을 최대 바이트. CFB 헤더 + FAT + FileHeader stream은
-/// 통상 파일 앞 64KB 이내에 위치. 안전 마진으로 1MB.
-const HWP5_SCAN_LIMIT: usize = 1024 * 1024;
+/// HWP5 암호 감지를 위해 읽을 최대 바이트.
+/// `pos > HWP5_HEADER_MAX_OFFSET`(64KB) 매치는 어차피 무시하므로 64KB + 헤더/플래그 여유(4KB)만 읽는다
+/// (종전 1MB 스캔 대비 HWP 파일당 사전 디스크 읽기 최대 15배 절감).
+const HWP5_SCAN_LIMIT: usize = HWP5_HEADER_MAX_OFFSET + 4 * 1024;
 
 /// PDF trailer 검색을 위한 tail 크기 (32KB).
 /// 표준 trailer는 파일 끝 근처에 있으며 %%EOF 앞 수 KB 이내.

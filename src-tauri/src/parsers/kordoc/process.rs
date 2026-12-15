@@ -25,51 +25,56 @@ pub(super) fn node_command(node: impl AsRef<std::ffi::OsStr>) -> std::process::C
     cmd
 }
 
-/// node 실행 파일 탐색 (번들 node 우선 → 시스템 PATH)
+/// node 실행 파일 탐색 (번들 node 우선 → 시스템 PATH, 프로세스 생애 1회 캐시)
 pub(super) fn which_node() -> Option<PathBuf> {
-    // 1. 번들된 node
-    //    Windows: $INSTALLDIR/resources/<NODE_BIN>
-    //    macOS:   Contents/Resources/resources/<NODE_BIN> (앱 번들)
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            #[cfg(target_os = "macos")]
-            {
-                let mac_bundled = dir
-                    .join("..")
-                    .join("Resources")
-                    .join("resources")
-                    .join(NODE_BIN);
-                if mac_bundled.exists() {
-                    return Some(mac_bundled);
+    static CACHED_NODE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    CACHED_NODE
+        .get_or_init(|| {
+            // 1. 번들된 node
+            //    Windows: $INSTALLDIR/resources/<NODE_BIN>
+            //    macOS:   Contents/Resources/resources/<NODE_BIN> (앱 번들)
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(dir) = exe.parent() {
+                    #[cfg(target_os = "macos")]
+                    {
+                        let mac_bundled = dir
+                            .join("..")
+                            .join("Resources")
+                            .join("resources")
+                            .join(NODE_BIN);
+                        if mac_bundled.exists() {
+                            return Some(mac_bundled);
+                        }
+                    }
+                    let bundled = dir.join("resources").join(NODE_BIN);
+                    if bundled.exists() {
+                        return Some(bundled);
+                    }
+                    // 폴백: 평평한 배치 (구버전 호환)
+                    let flat = dir.join(NODE_BIN);
+                    if flat.exists() {
+                        return Some(flat);
+                    }
                 }
             }
-            let bundled = dir.join("resources").join(NODE_BIN);
-            if bundled.exists() {
-                return Some(bundled);
-            }
-            // 폴백: 평평한 배치 (구버전 호환)
-            let flat = dir.join(NODE_BIN);
-            if flat.exists() {
-                return Some(flat);
-            }
-        }
-    }
 
-    // 2. 시스템 PATH (개발 모드 전용)
-    // 프로덕션에서는 PATH hijacking(CWE-426) 방지를 위해 번들 node 만 허용.
-    #[cfg(debug_assertions)]
-    {
-        which::which("node").ok()
-    }
-    #[cfg(not(debug_assertions))]
-    {
-        tracing::warn!(
-            "Bundled {} not found next to executable — \
-             HWP/HWPX parsing disabled. Reinstall the application.",
-            NODE_BIN
-        );
-        None
-    }
+            // 2. 시스템 PATH (개발 모드 전용)
+            // 프로덕션에서는 PATH hijacking(CWE-426) 방지를 위해 번들 node 만 허용.
+            #[cfg(debug_assertions)]
+            {
+                which::which("node").ok()
+            }
+            #[cfg(not(debug_assertions))]
+            {
+                tracing::warn!(
+                    "Bundled {} not found next to executable — \
+                     HWP/HWPX parsing disabled. Reinstall the application.",
+                    NODE_BIN
+                );
+                None
+            }
+        })
+        .clone()
 }
 
 /// 파일 크기 검증 (MAX_FILE_SIZE 초과 시 거부)

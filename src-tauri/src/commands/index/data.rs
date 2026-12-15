@@ -85,10 +85,15 @@ pub async fn clear_all_data(
     }
     clear_result.map_err(ApiError::from)?;
 
-    // 5. 파일명 캐시 클리어
+    // 5. 파일명 캐시 + AI 응답 캐시 클리어
     {
         let container = state.read()?;
         container.get_filename_cache().clear();
+    }
+    #[cfg(feature = "online")]
+    {
+        crate::commands::ai::cancel_all_ai_streams();
+        crate::commands::ai::invalidate_ai_caches();
     }
     tracing::info!("All data cleared");
 

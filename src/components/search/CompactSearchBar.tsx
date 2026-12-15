@@ -76,12 +76,19 @@ export const CompactSearchBar = memo(forwardRef<HTMLInputElement, CompactSearchB
 
     const handleKeyDown = useCallback(
       (e: React.KeyboardEvent<HTMLInputElement>) => {
-        if (submitsOnEnter && e.key === "Enter" && !e.nativeEvent.isComposing) {
+        if (
+          submitsOnEnter &&
+          e.key === "Enter" &&
+          !e.repeat &&
+          !e.nativeEvent.isComposing &&
+          e.keyCode !== 229 &&
+          !isLoading
+        ) {
           e.preventDefault();
           onSubmitNatural?.();
         }
       },
-      [submitsOnEnter, onSubmitNatural]
+      [submitsOnEnter, onSubmitNatural, isLoading]
     );
 
     return (

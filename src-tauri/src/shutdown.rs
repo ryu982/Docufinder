@@ -6,6 +6,9 @@ use tauri::Manager;
 
 /// 벡터 워커 정리 + 인덱스 저장 + DB 최적화 (종료/트레이 quit 공통)
 pub(crate) fn cleanup_vector_resources(container: &AppContainer) {
+    // 진행 중 AI 스트리밍 즉시 취소
+    #[cfg(feature = "online")]
+    crate::commands::ai::cancel_all_ai_streams();
     // FTS 파이프라인 즉시 취소 신호 (인덱싱 중 종료 시 스레드가 빠르게 탈출하도록)
     container.cancel_indexing();
     // 주기 sync task 중단 신호 (v2.5.2) — 루프가 최대 60초 내 탈출
@@ -31,6 +34,9 @@ pub(crate) fn cleanup_vector_resources(container: &AppContainer) {
 /// 앱 종료 절차 (트레이 quit + 창 닫기 공통):
 /// 즉시 취소 신호 → cleanup 교착 대비 3초 watchdog → 벡터 리소스 정리 → 프로세스 종료
 pub(crate) fn graceful_shutdown(app: &tauri::AppHandle) {
+    // 진행 중 AI 스트리밍 즉시 취소
+    #[cfg(feature = "online")]
+    crate::commands::ai::cancel_all_ai_streams();
     // 즉시 취소 신호 (인덱싱 스레드가 최대한 빨리 탈출하도록)
     if let Some(container) = app.try_state::<RwLock<AppContainer>>() {
         if let Ok(container) = container.read() {

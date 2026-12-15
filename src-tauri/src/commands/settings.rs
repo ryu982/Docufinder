@@ -821,12 +821,24 @@ pub async fn update_settings(
     // "켠 채로 다른 설정을 저장했다"를 구분하는 데 쓴다. 설정 모달은 300ms 디바운스
     // 자동저장이라 이 커맨드는 토글 하나 바꿀 때마다 들어온다.
     #[cfg_attr(not(feature = "online"), allow(unused_variables))]
-    let (ocr_was_enabled, semantic_was_enabled) = {
+    let (ocr_was_enabled, semantic_was_enabled, ai_config_changed) = {
         let container = state.read()?;
         let prev = container.get_settings();
+        let ai_changed = prev.ai_provider != settings.ai_provider
+            || prev.ai_model != settings.ai_model
+            || (prev.ai_temperature - settings.ai_temperature).abs() > f32::EPSILON
+            || prev.ai_max_tokens != settings.ai_max_tokens
+            || prev.ai_base_url != settings.ai_base_url
+            || prev.ai_enabled != settings.ai_enabled
+            || prev.group_versions != settings.group_versions;
         container.update_settings_cache(settings.clone());
-        (prev.ocr_enabled, prev.semantic_search_enabled)
+        (prev.ocr_enabled, prev.semantic_search_enabled, ai_changed)
     };
+
+    #[cfg(feature = "online")]
+    if ai_config_changed {
+        crate::commands::ai::invalidate_ai_caches();
+    }
 
     // 전역 formula OCR 토글 — kordoc 사이드카 호출 시 --formula-ocr 플래그 전파용
     crate::parsers::kordoc::set_formula_ocr_enabled(settings.formula_ocr_enabled);
